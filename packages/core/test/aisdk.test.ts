@@ -2,6 +2,7 @@ import { APICallError } from "@ai-sdk/provider"
 import type { LanguageModelV3, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { AISDK } from "@opencode/core/aisdk"
+import { AntigravityLanguageModel } from "@opencode/core/plugin/provider/antigravity/language-model/antigravity-language-model"
 import { ModelRetry } from "@opencode/core/model-retry"
 import { toSessionError } from "@opencode/core/session/to-session-error"
 import { Model } from "@opencode/core/model"
@@ -436,6 +437,47 @@ it.effect("closes the open AI SDK reasoning part when the next one starts", () =
       { type: "reasoning-start", id: "rs_1:1", providerMetadata: undefined },
       { type: "reasoning-delta", id: "rs_1:1", text: "Second summary", providerMetadata: undefined },
       { type: "reasoning-end", id: "rs_1:1", providerMetadata: { gateway: { encrypted: "final" } } },
+    ])
+  }),
+)
+
+it.effect("keeps antigravity text said between tool calls as separate fragments, in order", () =>
+  Effect.gen(function* () {
+    const renderer = AntigravityLanguageModel.makeRenderer()
+    const parts = [
+      ...renderer.push({ kind: "message", text: "Checking." }),
+      ...renderer.push({ kind: "tool-call", call: { toolCallId: "call-1", toolName: "run", status: "pending" } }),
+      ...renderer.push({ kind: "tool-call-update", call: { toolCallId: "call-1", status: "completed" } }),
+      ...renderer.push({ kind: "message", text: "Finished." }),
+      ...renderer.end(),
+      { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage } as const,
+    ]
+    const aisdk = yield* AISDK.Service
+    yield* aisdk.hook.sdk((event) => {
+      event.sdk = { languageModel: () => streamModel(parts) }
+    })
+
+    const resolved = yield* aisdk.model(model("@ai-sdk/gateway"))
+    const events = Array.from(
+      yield* ai.stream(ai.request({ model: resolved, prompt: "Go" })).pipe(Stream.runCollect, Effect.provide(client)),
+    )
+
+    expect(
+      events.flatMap((event) =>
+        (event.type.startsWith("text-") || event.type.startsWith("tool-")) && "id" in event
+          ? [[event.type, event.id]]
+          : [],
+      ),
+    ).toEqual([
+      ["text-start", "text"],
+      ["text-delta", "text"],
+      ["text-end", "text"],
+      ["tool-input-start", "call-1"],
+      ["tool-call", "call-1"],
+      ["tool-result", "call-1"],
+      ["text-start", "text-1"],
+      ["text-delta", "text-1"],
+      ["text-end", "text-1"],
     ])
   }),
 )

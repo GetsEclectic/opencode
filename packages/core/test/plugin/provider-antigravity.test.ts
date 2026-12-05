@@ -81,7 +81,48 @@ describe("AntigravityCatalog", () => {
   it.effect("renders the agent's answer as text", () =>
     Effect.sync(() => {
       const parts = AntigravityLanguageModel.makeRenderer().push({ kind: "message", text: "hello" })
-      expect(parts).toEqual([{ type: "text-delta", id: "text", delta: "hello" }])
+      expect(parts).toEqual([
+        { type: "text-start", id: "text" },
+        { type: "text-delta", id: "text", delta: "hello" },
+      ])
+    }),
+  )
+
+  it.effect("keeps text said between tool calls in its own part, in order", () =>
+    Effect.sync(() => {
+      const renderer = AntigravityLanguageModel.makeRenderer()
+      const parts = [
+        ...renderer.push({ kind: "thought", text: "plan" }),
+        ...renderer.push({ kind: "message", text: "Checking " }),
+        ...renderer.push({ kind: "message", text: "sessions." }),
+        ...renderer.push({ kind: "tool-call", call: { toolCallId: "call-1", toolName: "run", status: "pending" } }),
+        ...renderer.push({ kind: "message", text: "Found it." }),
+        ...renderer.push({ kind: "tool-call-update", call: { toolCallId: "call-1", status: "completed" } }),
+        ...renderer.push({ kind: "thought", text: "done" }),
+        ...renderer.push({ kind: "message", text: "Finished." }),
+        ...renderer.end(),
+      ]
+      expect(
+        parts.map((part) => [part.type, "id" in part ? part.id : "toolCallId" in part ? part.toolCallId : undefined]),
+      ).toEqual([
+        ["reasoning-start", "reasoning"],
+        ["reasoning-delta", "reasoning"],
+        ["text-start", "text"],
+        ["text-delta", "text"],
+        ["text-delta", "text"],
+        ["reasoning-end", "reasoning"],
+        ["text-end", "text"],
+        ["tool-input-start", "call-1"],
+        ["text-start", "text-1"],
+        ["text-delta", "text-1"],
+        ["tool-call", "call-1"],
+        ["tool-result", "call-1"],
+        ["reasoning-start", "reasoning-1"],
+        ["reasoning-delta", "reasoning-1"],
+        ["text-delta", "text-1"],
+        ["reasoning-end", "reasoning-1"],
+        ["text-end", "text-1"],
+      ])
     }),
   )
 
@@ -101,7 +142,14 @@ describe("AntigravityCatalog", () => {
         ...renderer.push({ kind: "tool-call-update", call: { toolCallId: "call-1", status: "completed" } }),
         ...renderer.end(),
       ]
-      expect(parts.length).toBe(2)
+      expect(parts.length).toBe(3)
+      expect(parts[0]).toEqual({
+        type: "tool-input-start",
+        id: "call-1",
+        toolName: "read_file",
+        providerExecuted: true,
+      })
+      parts.shift()
       expect(parts[0]).toMatchObject({
         type: "tool-call",
         toolCallId: "call-1",
@@ -132,7 +180,7 @@ describe("AntigravityCatalog", () => {
       const renderer = AntigravityLanguageModel.makeRenderer()
       expect(
         renderer.push({ kind: "tool-call", call: { toolCallId: "call-3", toolName: "run", status: "pending" } }),
-      ).toEqual([])
+      ).toEqual([{ type: "tool-input-start", id: "call-3", toolName: "run", providerExecuted: true }])
       const parts = renderer.end()
       expect(parts.length).toBe(2)
       expect(parts[1]).toMatchObject({ type: "tool-result", isError: true, result: { status: "incomplete" } })
@@ -235,7 +283,7 @@ describe("AntigravityCatalog", () => {
       if (lead.kind !== "text") throw new Error("expected text")
       expect(lead.text).toContain("<instructions>\nyou are an agent\n</instructions>")
       expect(lead.text).toContain("[User]: fix the flaky test in foo.ts")
-      expect(lead.text).toContain("[Assistant]: Looking at foo.ts\n[tool call read]: {\"path\":\"foo.ts\"}")
+      expect(lead.text).toContain('[Assistant]: Looking at foo.ts\n[tool call read]: {"path":"foo.ts"}')
       expect(lead.text).toContain("[Tool]: [tool result read]: export const x = 1")
       expect(lead.text).not.toContain("hidden")
       expect(lead.text).not.toContain("Write the checkpoint summary.")
@@ -262,10 +310,18 @@ describe("AntigravityCatalog", () => {
         ...renderer.push({ kind: "message", text: "- final" }),
       ]
       expect(pushed.filter((part) => part.type === "text-delta")).toEqual([])
-      expect(renderer.end()).toEqual([{ type: "text-delta", id: "text", delta: "## Objective\n- final" }])
+      expect(renderer.end()).toEqual([
+        { type: "text-start", id: "text" },
+        { type: "text-delta", id: "text", delta: "## Objective\n- final" },
+        { type: "reasoning-end", id: "reasoning" },
+        { type: "text-end", id: "text" },
+      ])
       const live = AntigravityLanguageModel.makeRenderer()
-      expect(live.push({ kind: "message", text: "hi" })).toEqual([{ type: "text-delta", id: "text", delta: "hi" }])
-      expect(live.end()).toEqual([])
+      expect(live.push({ kind: "message", text: "hi" })).toEqual([
+        { type: "text-start", id: "text" },
+        { type: "text-delta", id: "text", delta: "hi" },
+      ])
+      expect(live.end()).toEqual([{ type: "text-end", id: "text" }])
     }),
   )
 

@@ -142,13 +142,13 @@ function readLatest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] 
 function readRequest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {
   const last = prompt.findLastIndex((message) => message.role === "user")
   const system = prompt.flatMap((message) => (message.role === "system" && message.content ? [message.content] : []))
-  const history = prompt
-    .slice(0, last === -1 ? prompt.length : last)
-    .flatMap((message) => {
-      if (message.role === "system") return []
-      const text = renderMessage(message)
-      return text ? [`[${message.role === "user" ? "User" : message.role === "tool" ? "Tool" : "Assistant"}]: ${text}`] : []
-    })
+  const history = prompt.slice(0, last === -1 ? prompt.length : last).flatMap((message) => {
+    if (message.role === "system") return []
+    const text = renderMessage(message)
+    return text
+      ? [`[${message.role === "user" ? "User" : message.role === "tool" ? "Tool" : "Assistant"}]: ${text}`]
+      : []
+  })
   const task = last === -1 ? [] : readLatest([prompt[last]])
   const sections = [
     system.length > 0 ? `<instructions>\n${system.join("\n\n")}\n</instructions>` : "",
@@ -238,11 +238,40 @@ interface Call {
  * ends. The agent sometimes takes another step after answering and writes the answer again, which
  * would leave a summary or a title in two copies; a new message after any other update replaces
  * the one before it.
+ *
+ * The agent interleaves its text and thoughts with its tool calls. OpenCode keeps one part per
+ * text or reasoning id, so each run of text between tool calls gets its own id and is closed when a
+ * tool call begins, and the call's input is started there, so the parts keep the order the agent
+ * produced them in. Reusing one id would fold every paragraph of the turn into the first part,
+ * ahead of all its tool calls.
  */
 export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Renderer {
   const calls = new Map<string, Call>()
   let held = ""
   let stepped = false
+  let segment = 0
+  const open: { text?: string; reasoning?: string } = {}
+  const delta = (kind: "text" | "reasoning", text: string): LanguageModelV3StreamPart[] => {
+    const current = open[kind]
+    const id = current ?? (segment === 0 ? kind : `${kind}-${segment}`)
+    open[kind] = id
+    const start: LanguageModelV3StreamPart[] =
+      current !== undefined ? [] : [kind === "text" ? { type: "text-start", id } : { type: "reasoning-start", id }]
+    return [
+      ...start,
+      kind === "text" ? { type: "text-delta", id, delta: text } : { type: "reasoning-delta", id, delta: text },
+    ]
+  }
+  /** Ends the open text and reasoning, so whatever the agent says next starts a new part. */
+  const close = (): LanguageModelV3StreamPart[] => {
+    const parts: LanguageModelV3StreamPart[] = []
+    if (open.reasoning !== undefined) parts.push({ type: "reasoning-end", id: open.reasoning })
+    if (open.text !== undefined) parts.push({ type: "text-end", id: open.text })
+    if (parts.length > 0) segment += 1
+    open.reasoning = undefined
+    open.text = undefined
+    return parts
+  }
   const settle = (id: string, call: Call, status: string, isError: boolean): LanguageModelV3StreamPart[] => {
     call.settled = true
     return [
@@ -265,17 +294,18 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
   return {
     push: (update) => {
       if (update.kind === "message") {
-        if (!options.finalOnly) return [{ type: "text-delta", id: "text", delta: update.text }]
+        if (!options.finalOnly) return delta("text", update.text)
         if (stepped) held = ""
         stepped = false
         held += update.text
         return []
       }
       if (options.finalOnly && held.length > 0 && update.kind !== "context") stepped = true
-      if (update.kind === "thought") return [{ type: "reasoning-delta", id: "reasoning", delta: update.text }]
+      if (update.kind === "thought") return delta("reasoning", update.text)
       if (update.kind === "context") return []
       const reported = update.call
       let call = calls.get(reported.toolCallId)
+      const started: LanguageModelV3StreamPart[] = []
       if (!call) {
         call = {
           toolName: reported.toolName ?? reported.title ?? "unknown",
@@ -284,21 +314,27 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
           settled: false,
         }
         calls.set(reported.toolCallId, call)
+        started.push(...close(), {
+          type: "tool-input-start",
+          id: reported.toolCallId,
+          toolName: call.toolName,
+          providerExecuted: true,
+        })
       } else if (!call.settled) {
         if (reported.args !== undefined) call.args = reported.args
         if (reported.title !== undefined) call.title = reported.title
       }
-      if (call.settled) return []
-      if (reported.status === "completed") return settle(reported.toolCallId, call, "completed", false)
-      if (reported.status === "failed") return settle(reported.toolCallId, call, "failed", true)
-      return []
+      if (call.settled) return started
+      if (reported.status === "completed") return [...started, ...settle(reported.toolCallId, call, "completed", false)]
+      if (reported.status === "failed") return [...started, ...settle(reported.toolCallId, call, "failed", true)]
+      return started
     },
     end: () => {
-      const text: LanguageModelV3StreamPart[] =
-        held.length > 0 ? [{ type: "text-delta", id: "text", delta: held }] : []
+      const text: LanguageModelV3StreamPart[] = held.length > 0 ? delta("text", held) : []
       held = ""
       return [
         ...text,
+        ...close(),
         ...[...calls].flatMap(([id, call]) => (call.settled ? [] : settle(id, call, "incomplete", true))),
       ]
     },
