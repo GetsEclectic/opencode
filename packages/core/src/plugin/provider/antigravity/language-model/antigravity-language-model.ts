@@ -312,7 +312,10 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
     end: () => {
       const text: LanguageModelV3StreamPart[] = held.length > 0 ? [{ type: "text-delta", id: "text", delta: held }] : []
       held = ""
-      return [...text, ...[...calls].flatMap(([id, call]) => (call.settled ? [] : settle(id, call, "incomplete", true)))]
+      return [
+        ...text,
+        ...[...calls].flatMap(([id, call]) => (call.settled ? [] : settle(id, call, "incomplete", true))),
+      ]
     },
   }
 }
