@@ -4,6 +4,7 @@ import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
   LanguageModelV3FinishReason,
+  LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
@@ -44,16 +45,17 @@ export class Model implements LanguageModelV3 {
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
     const headers = options.headers ?? {}
     const settings = options.providerOptions?.[Provider.ID.antigravity]
+    const kind = headers[KIND_HEADER]
     const request: AntigravitySession.Request = {
       sessionID: headers[SESSION_HEADER],
       agent: headers[AGENT_HEADER],
-      kind: headers[KIND_HEADER],
+      kind,
       model: this.modelId,
       slug: typeof settings?.slug === "string" ? settings.slug : undefined,
       effort: typeof settings?.effort === "string" ? settings.effort : undefined,
-      prompt: readPrompt(options),
+      prompt: readPrompt(options, kind),
     }
-    const renderer = makeRenderer()
+    const renderer = makeRenderer({ finalOnly: kind !== undefined && kind !== "primary" })
     let cancelled = false
     let task: Promise<void>
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
@@ -100,12 +102,28 @@ export class Model implements LanguageModelV3 {
 }
 
 /**
- * The host's system prompt is not forwarded: it describes OpenCode's tools, which the agent does
- * not have, and the agent reads the project's instruction files itself.
+ * What the agent is sent for a request of `kind`.
+ *
+ * A primary turn continues the session's own CLI conversation, which already holds the history, so
+ * only the latest user message goes. The host's system prompt is not forwarded: it describes
+ * OpenCode's tools, which the agent does not have, and the agent reads the project's instruction
+ * files itself.
+ *
+ * Any other request, such as a compaction summary or a title, runs in a fresh CLI conversation that
+ * has seen nothing, so it is sent the whole request as one transcript: its instructions, every
+ * message, then the task. Sending only the task would leave a summary nothing to summarize.
  */
-export function readPrompt(options: LanguageModelV3CallOptions): AntigravityACP.PromptPart[] {
-  for (let index = options.prompt.length - 1; index >= 0; index -= 1) {
-    const message = options.prompt[index]
+export function readPrompt(
+  options: Pick<LanguageModelV3CallOptions, "prompt">,
+  kind?: string,
+): AntigravityACP.PromptPart[] {
+  if (kind !== undefined && kind !== "primary") return readRequest(options.prompt)
+  return readLatest(options.prompt)
+}
+
+function readLatest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {
+  for (let index = prompt.length - 1; index >= 0; index -= 1) {
+    const message = prompt[index]
     if (message.role !== "user") continue
     const parts = message.content.flatMap((part): AntigravityACP.PromptPart[] => {
       if (part.type === "text") return part.text.length > 0 ? [{ kind: "text", text: part.text }] : []
@@ -115,6 +133,70 @@ export function readPrompt(options: LanguageModelV3CallOptions): AntigravityACP.
     if (parts.length > 0) return parts
   }
   return [{ kind: "text", text: "[continue]" }]
+}
+
+/**
+ * The whole request as text, with the images of its last user message attached. The last user
+ * message is the task and goes last, after the transcript it is about.
+ */
+function readRequest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {
+  const last = prompt.findLastIndex((message) => message.role === "user")
+  const system = prompt.flatMap((message) => (message.role === "system" && message.content ? [message.content] : []))
+  const history = prompt
+    .slice(0, last === -1 ? prompt.length : last)
+    .flatMap((message) => {
+      if (message.role === "system") return []
+      const text = renderMessage(message)
+      return text ? [`[${message.role === "user" ? "User" : message.role === "tool" ? "Tool" : "Assistant"}]: ${text}`] : []
+    })
+  const task = last === -1 ? [] : readLatest([prompt[last]])
+  const sections = [
+    system.length > 0 ? `<instructions>\n${system.join("\n\n")}\n</instructions>` : "",
+    history.length > 0 ? `<conversation>\n${history.join("\n\n")}\n</conversation>` : "",
+  ].filter(Boolean)
+  if (sections.length === 0) return task.length > 0 ? task : [{ kind: "text", text: "[continue]" }]
+  const lead: AntigravityACP.PromptPart = { kind: "text", text: sections.join("\n\n") }
+  return [lead, ...task.filter((part) => part.kind !== "text" || part.text !== "[continue]")]
+}
+
+function renderMessage(message: Exclude<LanguageModelV3Prompt[number], { role: "system" }>) {
+  return message.content
+    .map((part) => {
+      switch (part.type) {
+        case "text":
+          return part.text
+        case "file":
+          return `[file: ${part.filename ?? part.mediaType}]`
+        case "tool-call":
+          return `[tool call ${part.toolName}]: ${stringify(part.input)}`
+        case "tool-result":
+          return `[tool result ${part.toolName}]: ${renderOutput(part.output)}`
+        default:
+          return ""
+      }
+    })
+    .filter((text) => text.length > 0)
+    .join("\n")
+}
+
+function renderOutput(output: { type: string; value?: unknown; reason?: string }): string {
+  if (output.type === "text" || output.type === "error-text") return String(output.value ?? "")
+  if (output.type === "json" || output.type === "error-json") return stringify(output.value)
+  if (output.type === "execution-denied") return `[denied${output.reason ? `: ${output.reason}` : ""}]`
+  if (output.type === "content" && Array.isArray(output.value))
+    return output.value
+      .map((item: { type?: string; text?: string }) => (item.type === "text" ? (item.text ?? "") : `[${item.type}]`))
+      .join("\n")
+  return ""
+}
+
+function stringify(value: unknown) {
+  if (typeof value === "string") return value
+  try {
+    return JSON.stringify(value) ?? ""
+  } catch {
+    return String(value)
+  }
 }
 
 /** The agent takes images as base64 data, so a link it cannot fetch is passed on as text. */
@@ -151,9 +233,16 @@ interface Call {
  * The agent updates a tool call until it finishes, but OpenCode rejects a repeated call or result id.
  * So a call keeps the name it first had and is emitted with its result once, when it completes or
  * fails. The calls are provider executed: OpenCode has no tools with these names to run.
+ *
+ * With `finalOnly`, the text is held and only the agent's last message is emitted, when the turn
+ * ends. The agent sometimes takes another step after answering and writes the answer again, which
+ * would leave a summary or a title in two copies; a new message after any other update replaces
+ * the one before it.
  */
-export function makeRenderer(): Renderer {
+export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Renderer {
   const calls = new Map<string, Call>()
+  let held = ""
+  let stepped = false
   const settle = (id: string, call: Call, status: string, isError: boolean): LanguageModelV3StreamPart[] => {
     call.settled = true
     return [
@@ -175,7 +264,14 @@ export function makeRenderer(): Renderer {
   }
   return {
     push: (update) => {
-      if (update.kind === "message") return [{ type: "text-delta", id: "text", delta: update.text }]
+      if (update.kind === "message") {
+        if (!options.finalOnly) return [{ type: "text-delta", id: "text", delta: update.text }]
+        if (stepped) held = ""
+        stepped = false
+        held += update.text
+        return []
+      }
+      if (options.finalOnly && held.length > 0 && update.kind !== "context") stepped = true
       if (update.kind === "thought") return [{ type: "reasoning-delta", id: "reasoning", delta: update.text }]
       if (update.kind === "context") return []
       const reported = update.call
@@ -197,7 +293,15 @@ export function makeRenderer(): Renderer {
       if (reported.status === "failed") return settle(reported.toolCallId, call, "failed", true)
       return []
     },
-    end: () => [...calls].flatMap(([id, call]) => (call.settled ? [] : settle(id, call, "incomplete", true))),
+    end: () => {
+      const text: LanguageModelV3StreamPart[] =
+        held.length > 0 ? [{ type: "text-delta", id: "text", delta: held }] : []
+      held = ""
+      return [
+        ...text,
+        ...[...calls].flatMap(([id, call]) => (call.settled ? [] : settle(id, call, "incomplete", true))),
+      ]
+    },
   }
 }
 

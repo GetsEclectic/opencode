@@ -202,6 +202,83 @@ describe("AntigravityCatalog", () => {
     }),
   )
 
+  it.effect("sends a compaction the whole conversation, not just its summary prompt", () =>
+    Effect.sync(() => {
+      const prompt = [
+        { role: "system" as const, content: "you are an agent" },
+        { role: "user" as const, content: [{ type: "text" as const, text: "fix the flaky test in foo.ts" }] },
+        {
+          role: "assistant" as const,
+          content: [
+            { type: "reasoning" as const, text: "hidden" },
+            { type: "text" as const, text: "Looking at foo.ts" },
+            { type: "tool-call" as const, toolCallId: "c1", toolName: "read", input: { path: "foo.ts" } },
+          ],
+        },
+        {
+          role: "tool" as const,
+          content: [
+            {
+              type: "tool-result" as const,
+              toolCallId: "c1",
+              toolName: "read",
+              output: { type: "text" as const, value: "export const x = 1" },
+            },
+          ],
+        },
+        { role: "user" as const, content: [{ type: "text" as const, text: "Write the checkpoint summary." }] },
+      ]
+      const parts = AntigravityLanguageModel.readPrompt({ prompt }, "compaction")
+      expect(parts).toHaveLength(2)
+      expect(parts[1]).toEqual({ kind: "text", text: "Write the checkpoint summary." })
+      const lead = parts[0]
+      if (lead.kind !== "text") throw new Error("expected text")
+      expect(lead.text).toContain("<instructions>\nyou are an agent\n</instructions>")
+      expect(lead.text).toContain("[User]: fix the flaky test in foo.ts")
+      expect(lead.text).toContain("[Assistant]: Looking at foo.ts\n[tool call read]: {\"path\":\"foo.ts\"}")
+      expect(lead.text).toContain("[Tool]: [tool result read]: export const x = 1")
+      expect(lead.text).not.toContain("hidden")
+      expect(lead.text).not.toContain("Write the checkpoint summary.")
+      // A primary turn continues the CLI's own conversation, so it still sends only the latest message.
+      expect(AntigravityLanguageModel.readPrompt({ prompt }, "primary")).toEqual([
+        { kind: "text", text: "Write the checkpoint summary." },
+      ])
+      expect(AntigravityLanguageModel.readPrompt({ prompt })).toEqual([
+        { kind: "text", text: "Write the checkpoint summary." },
+      ])
+    }),
+  )
+
+  it.effect("keeps only the agent's last message for a request outside the conversation", () =>
+    Effect.sync(() => {
+      const renderer = AntigravityLanguageModel.makeRenderer({ finalOnly: true })
+      const pushed = [
+        ...renderer.push({ kind: "thought", text: "plan" }),
+        ...renderer.push({ kind: "message", text: "## Objective\n" }),
+        ...renderer.push({ kind: "message", text: "- first" }),
+        ...renderer.push({ kind: "context", used: 10, size: 100 }),
+        ...renderer.push({ kind: "thought", text: "again" }),
+        ...renderer.push({ kind: "message", text: "## Objective\n" }),
+        ...renderer.push({ kind: "message", text: "- final" }),
+      ]
+      expect(pushed.filter((part) => part.type === "text-delta")).toEqual([])
+      expect(renderer.end()).toEqual([{ type: "text-delta", id: "text", delta: "## Objective\n- final" }])
+      const live = AntigravityLanguageModel.makeRenderer()
+      expect(live.push({ kind: "message", text: "hi" })).toEqual([{ type: "text-delta", id: "text", delta: "hi" }])
+      expect(live.end()).toEqual([])
+    }),
+  )
+
+  it.effect("sends a lone request with no history as its task alone", () =>
+    Effect.sync(() => {
+      const parts = AntigravityLanguageModel.readPrompt(
+        { prompt: [{ role: "user", content: [{ type: "text", text: "title this" }] }] },
+        "title",
+      )
+      expect(parts).toEqual([{ kind: "text", text: "title this" }])
+    }),
+  )
+
   it.effect("reports the agent's context count as input, not the turn's summed usage", () =>
     Effect.sync(() => {
       const summed = { input: 900_000, output: 50, thought: 7, cacheRead: 800_000, cacheWrite: 0, total: 1_700_057 }

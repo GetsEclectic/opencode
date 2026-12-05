@@ -74,7 +74,18 @@ from a request outside a session.
 
 ## Prompts
 
-Each turn sends the agent the latest user message: its text and its images. Images go as ACP image content when the
+Each turn of the session's conversation sends the agent the latest user message: its text and its images. The CLI
+session already holds the history.
+
+A request outside the conversation, such as a compaction summary or a title, runs in a fresh CLI session that has seen
+nothing, so it is sent the whole request as text: the request's system instructions, every earlier message with its
+tool calls and results, then the last user message as the task. For these requests only the agent's last message is
+kept, because the agent sometimes takes another step after answering and writes the answer again.
+
+Sending such a request only its last user message left compaction summarizing an empty conversation, with "(none)" in
+every section of the checkpoint.
+
+Images go as ACP image content when the
 agent says it accepts them, and as a note that one was attached otherwise. A linked image the agent cannot fetch is sent
 as its link.
 
