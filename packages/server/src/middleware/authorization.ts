@@ -13,6 +13,11 @@ import {
   MACHINE_LINK_PATH,
 } from "@opencode/protocol/groups/machine"
 import { PAIRING_CONNECT_PATH } from "@opencode/protocol/groups/server"
+import {
+  ARTIFACT_DATA_COLLECTION_PATH,
+  ARTIFACT_DATA_DOC_PATH,
+  ARTIFACT_DATA_TOKEN_QUERY,
+} from "@opencode/protocol/groups/artifact"
 import { Effect, Layer, Redacted } from "effect"
 import { Base64 } from "effect/encoding"
 import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -130,6 +135,15 @@ export const authorizationLayer = Layer.effect(
           const ticket = singleSearchParam(params, MACHINE_FILE_TICKET_QUERY)
           const path = singleSearchParam(params, "path")
           if (ticket !== undefined && path !== undefined && ServerAuth.verifyFileTicket(ticket, path, config))
+            return yield* effect
+        }
+        // An artifact page holds a data token for its own artifact instead of the server's credential. Verify it against
+        // the artifact ID Effect parsed from the selected route, so the token opens that artifact's data and nothing else.
+        if (route.route.path === ARTIFACT_DATA_COLLECTION_PATH || route.route.path === ARTIFACT_DATA_DOC_PATH) {
+          const token = singleSearchParam(params, ARTIFACT_DATA_TOKEN_QUERY)
+          const routeParams = yield* HttpRouter.params
+          const artifactID = routeParams.artifactID
+          if (token !== undefined && artifactID && ServerAuth.verifyArtifactDataToken(token, artifactID, config))
             return yield* effect
         }
         // Browser stream tunnel upgrades authenticate with a short-lived, single-use attachment-bound ticket

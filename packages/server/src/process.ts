@@ -12,6 +12,7 @@ import { hasPersistentPtyConnectTicketURL } from "@opencode/protocol/groups/pers
 import { hasBrowserTunnelUpgrade } from "@opencode/protocol/groups/experimental/browser-tunnel"
 import { hasMcpClientTicketURL } from "@opencode/protocol/groups/mcp"
 import { hasMachineFileTicketURL, isMachineLinkUpgrade } from "@opencode/protocol/groups/machine"
+import { hasArtifactDataTokenURL } from "@opencode/protocol/groups/artifact"
 import { isPairingConnectURL } from "@opencode/protocol/groups/server"
 import { Global } from "@opencode/util/global"
 import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
@@ -234,7 +235,9 @@ function dispatch(
         (hasPtyConnectTicketURL(url) ||
           hasPersistentPtyConnectTicketURL(url) ||
           hasMcpClientTicketURL(url))) ||
-        ((request.method === "GET" || request.method === "HEAD") && hasMachineFileTicketURL(url)))
+        ((request.method === "GET" || request.method === "HEAD") && hasMachineFileTicketURL(url)) ||
+        // The router's authorization verifies the artifact data token against the route it selects.
+        ((request.method === "GET" || request.method === "POST") && hasArtifactDataTokenURL(url)))
     if (
       !(url !== undefined && isPairingConnectURL(url)) &&
       (!ready ||

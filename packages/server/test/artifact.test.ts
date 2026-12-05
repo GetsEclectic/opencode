@@ -6,6 +6,7 @@ import { Effect } from "effect"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { serveRoutes } from "./fixture/routes"
+import { startServer } from "./fixture/server"
 
 const client = (handler: (request: Request) => Promise<Response>) =>
   OpenCode.make({
@@ -220,5 +221,114 @@ export default {
   // As the suite's first server boot, this test pays the process's cold load of the Location graph (built-in plugins,
   // the models catalog, lazily imported modules). sdk's first host boot shows that cost: 0.7-4s on Windows CI against
   // 0.25s on Linux. This test then boots three Locations and a local plugin.
+  30_000,
+)
+
+it.live(
+  "lets an artifact page save and read its own data with the token its view hands it, and nothing else",
+  () =>
+    Effect.gen(function* () {
+      const tmp = (yield* tmpdirScoped("opencode-artifact-data-api-")).path
+      const project = path.join(tmp, "project")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(project, { recursive: true })
+        await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({ experimental: { artifacts: true } }))
+      })
+      const server = yield* startServer(path.join(tmp, "config"))
+      const at = (route: string) => {
+        const url = new URL(route, server.base)
+        url.searchParams.set("location[directory]", project)
+        return url
+      }
+      const call = (route: string | URL, init: RequestInit = {}) =>
+        fetch(typeof route === "string" ? new URL(route, server.base) : route, init)
+      // What a sandboxed page's fetch sends: an opaque origin, cross-site, no credentials.
+      const page = { origin: "null", "sec-fetch-site": "cross-site", "sec-fetch-mode": "cors" }
+
+      yield* Effect.promise(async () => {
+        const create = async (title: string) => {
+          const response = await call(at("/api/experimental/artifacts"), {
+            method: "POST",
+            headers: { ...server.headers, "content-type": "application/json" },
+            body: JSON.stringify({
+              title,
+              files: { "index.html": "<!DOCTYPE html><html><head><title>t</title></head><body>hi</body></html>" },
+            }),
+          })
+          expect(response.status).toBe(200)
+          return ((await response.json()) as { data: { id: string } }).data.id
+        }
+        const id = await create("Rulings")
+        const other = await create("Other")
+
+        // The view (opened with the server's credential, as the app's new tab does) carries the shim after the doctype.
+        const view = await call(`/api/experimental/artifacts/${id}/view/`, { headers: server.headers })
+        expect(view.status).toBe(200)
+        const html = await view.text()
+        expect(html.startsWith("<!DOCTYPE html><script>")).toBe(true)
+        expect(html).toContain("window,\"opencodeArtifact\"")
+        expect(html).not.toContain("secret")
+        expect(html).not.toContain(btoa("opencode:secret"))
+        const token = /"token":"([^"]+)"/.exec(html)?.[1]
+        expect(token).toBeDefined()
+
+        const data = (artifact: string, rest: string, key = token) => {
+          const url = new URL(`/api/experimental/artifacts/${artifact}/data/${rest}`, server.base)
+          if (key) url.searchParams.set("token", key)
+          return url
+        }
+
+        // Write and read back from the page's opaque origin with the token alone.
+        const put = await call(data(id, "rulings/q1"), {
+          method: "POST",
+          headers: { ...page, "content-type": "text/plain" },
+          body: JSON.stringify({ verdict: "accept" }),
+        })
+        expect(put.status).toBe(200)
+        expect(put.headers.get("access-control-allow-origin")).toBe("*")
+        expect(await put.json()).toMatchObject({ doc: "q1", value: { verdict: "accept" } })
+        const got = await call(data(id, "rulings/q1"), { headers: page })
+        expect(got.status).toBe(200)
+        expect(((await got.json()) as { value: unknown }).value).toEqual({ verdict: "accept" })
+        const listed = await call(data(id, "rulings"), { headers: page })
+        expect(((await listed.json()) as { doc: string }[]).map((doc) => doc.doc)).toEqual(["q1"])
+
+        // Missing docs and bad input answer readably from the page.
+        const missing = await call(data(id, "rulings/q9"), { headers: page })
+        expect(missing.status).toBe(404)
+        expect(missing.headers.get("access-control-allow-origin")).toBe("*")
+        const bad = await call(data(id, "rulings/q2"), { method: "POST", headers: page, body: "{not json" })
+        expect(bad.status).toBe(400)
+        const big = await call(data(id, "rulings/q3"), {
+          method: "POST",
+          headers: page,
+          body: JSON.stringify("x".repeat(70 * 1024)),
+        })
+        expect(big.status).toBe(400)
+        // The pre-router refuses dot segments outright; the service refuses any other bad name.
+        const dots = await call(data(id, "rulings/%2E%2E"), { method: "POST", headers: page, body: "1" })
+        expect(dots.status).toBe(401)
+        const hidden = await call(data(id, "rulings/.hidden"), { method: "POST", headers: page, body: "1" })
+        expect(hidden.status).toBe(400)
+
+        // The token opens only its own artifact's data, and never the rest of the API.
+        expect((await call(data(other, "rulings/q1"), { headers: page })).status).toBe(401)
+        expect((await call(data(id, "rulings/q1", ""), { headers: page })).status).toBe(401)
+        expect((await call(data(id, "rulings/q1", "1.forged"), { headers: page })).status).toBe(401)
+        const api = new URL(`/api/experimental/artifacts/${id}`, server.base)
+        api.searchParams.set("token", token!)
+        // Refused by the cross-site guard (403) before authorization would refuse it (401).
+        expect([401, 403]).toContain((await call(api, { headers: page })).status)
+        expect((await call(api)).status).toBe(401)
+        const view2 = new URL(`/api/experimental/artifacts/${id}/view/`, server.base)
+        view2.searchParams.set("token", token!)
+        expect((await call(view2)).status).toBe(401)
+
+        // Agents read the same documents with the server's credential.
+        const agent = await call(data(id, "rulings", ""), { headers: server.headers })
+        expect(agent.status).toBe(200)
+        expect(((await agent.json()) as { value: unknown }[])[0]?.value).toEqual({ verdict: "accept" })
+      })
+    }),
   30_000,
 )

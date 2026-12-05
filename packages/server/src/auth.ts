@@ -90,6 +90,24 @@ function verify(token: string, now: number, mac: (expires: string) => string) {
   return actual.length === expected.length && timingSafeEqual(actual, expected)
 }
 
+// An artifact page runs as an opaque origin and must never see the server password, so the view route hands it an
+// artifact data token instead: signed with its own key over its expiry and the artifact ID, it reads and writes that one
+// artifact's saved data and nothing else, and is revoked with the password. Without a password the API is open anyway.
+export const ARTIFACT_DATA_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
+
+export function issueArtifactDataToken(config: Info, artifactID: string, now = Date.now()) {
+  const password = passwordOf(config)
+  if (password === undefined) return
+  const expires = String(Math.floor(now / 1000) + ARTIFACT_DATA_TOKEN_TTL_SECONDS)
+  return `${expires}.${sign(password, `${expires}\n${artifactID}`, ARTIFACT_DATA_KEY)}`
+}
+
+export function verifyArtifactDataToken(token: string, artifactID: string, config: Info, now = Date.now()) {
+  const password = passwordOf(config)
+  if (password === undefined) return false
+  return verify(token, now, (expires) => sign(password, `${expires}\n${artifactID}`, ARTIFACT_DATA_KEY))
+}
+
 // Browsers share cookies across ports on the same host, so the name carries the port to keep local servers apart.
 export function sessionCookieName(host: string | undefined) {
   const port = URL.parse(`http://${host ?? ""}`)?.port
@@ -98,6 +116,7 @@ export function sessionCookieName(host: string | undefined) {
 
 const SESSION_KEY = "opencode-session-v1"
 const FILE_TICKET_KEY = "opencode-machine-file-v1"
+const ARTIFACT_DATA_KEY = "opencode-artifact-data-v1"
 
 function sign(password: string, payload: string, label = SESSION_KEY) {
   const key = createHmac("sha256", password).update(label).digest()

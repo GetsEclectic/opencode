@@ -290,6 +290,12 @@ import type {
   ExperimentalArtifactsDeleteOutput,
   ExperimentalArtifactsViewInput,
   ExperimentalArtifactsViewOutput,
+  ExperimentalArtifactsDataListInput,
+  ExperimentalArtifactsDataListOutput,
+  ExperimentalArtifactsDataGetInput,
+  ExperimentalArtifactsDataGetOutput,
+  ExperimentalArtifactsDataPutInput,
+  ExperimentalArtifactsDataPutOutput,
   ExperimentalJobListInput,
   ExperimentalJobListOutput,
   ExperimentalJobCancelInput,
@@ -1898,6 +1904,45 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        data: {
+          list: (input: ExperimentalArtifactsDataListInput, requestOptions?: RequestOptions) =>
+            request<ExperimentalArtifactsDataListOutput>(
+              {
+                method: "GET",
+                path: `/api/experimental/artifacts/${encodeURIComponent(input.artifactID)}/data/${encodeURIComponent(input.collection)}`,
+                query: { location: input["location"], token: input["token"] },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404, 503],
+                empty: false,
+              },
+              requestOptions,
+            ),
+          get: (input: ExperimentalArtifactsDataGetInput, requestOptions?: RequestOptions) =>
+            request<ExperimentalArtifactsDataGetOutput>(
+              {
+                method: "GET",
+                path: `/api/experimental/artifacts/${encodeURIComponent(input.artifactID)}/data/${encodeURIComponent(input.collection)}/${encodeURIComponent(input.doc)}`,
+                query: { location: input["location"], token: input["token"] },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404, 503],
+                empty: false,
+              },
+              requestOptions,
+            ),
+          put: (input: ExperimentalArtifactsDataPutInput, requestOptions?: RequestOptions) =>
+            request<ExperimentalArtifactsDataPutOutput>(
+              {
+                method: "POST",
+                path: `/api/experimental/artifacts/${encodeURIComponent(input.artifactID)}/data/${encodeURIComponent(input.collection)}/${encodeURIComponent(input.doc)}`,
+                query: { location: input["location"], token: input["token"] },
+                body: input["payload"],
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404, 503],
+                empty: false,
+              },
+              requestOptions,
+            ),
+        },
       },
       job: {
         list: (input?: ExperimentalJobListInput, requestOptions?: RequestOptions) =>

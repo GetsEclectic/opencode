@@ -17,12 +17,14 @@ import { type HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiSchema } from "effect/http-api"
 import { locationErrors, requestRef, response } from "../location"
 import { missingSession } from "./session-error"
+import { ServerAuth } from "../auth"
 
 /** `artifacts.*` in the `server.experimental` group. Every route needs experimental.artifacts in the resolved Location. */
 export const makeArtifact = Effect.gen(function* () {
   const locations = yield* LocationServiceMap.Service
   const sessions = yield* Session.Service
   const kv = yield* KV.Service
+  const auth = yield* ServerAuth.Config
 
   const explicitDirectory = (
     request: HttpServerRequest.HttpServerRequest,
@@ -213,7 +215,10 @@ export const makeArtifact = Effect.gen(function* () {
               Effect.fail(new FileNotFoundError({ path: error.path, message: error.message })),
             ),
           )
-          return HttpServerResponse.uint8Array(file.bytes, {
+          const bytes = file.mime.startsWith("text/html")
+            ? withDataShim(file.bytes, artifactID, ServerAuth.issueArtifactDataToken(auth, artifactID))
+            : file.bytes
+          return HttpServerResponse.uint8Array(bytes, {
             status: 200,
             contentType: file.mime,
             headers: {
@@ -225,8 +230,113 @@ export const makeArtifact = Effect.gen(function* () {
           })
         }),
       ).pipe(mapCommon),
+
+    dataList: (
+      params: { readonly artifactID: Artifact.ID; readonly collection: string },
+      query: { readonly location?: { readonly directory?: string } },
+      request: HttpServerRequest.HttpServerRequest,
+    ) =>
+      dataResponse(
+        inLocation(
+          request,
+          { location: query.location, artifactID: params.artifactID },
+          Effect.gen(function* () {
+            const artifacts = yield* Artifact.Service
+            return yield* artifacts.dataList(params.artifactID, params.collection)
+          }),
+        ).pipe(mapCommon),
+      ),
+
+    dataGet: (
+      params: { readonly artifactID: Artifact.ID; readonly collection: string; readonly doc: string },
+      query: { readonly location?: { readonly directory?: string } },
+      request: HttpServerRequest.HttpServerRequest,
+    ) =>
+      dataResponse(
+        inLocation(
+          request,
+          { location: query.location, artifactID: params.artifactID },
+          Effect.gen(function* () {
+            const artifacts = yield* Artifact.Service
+            return yield* artifacts.dataGet(params.artifactID, params.collection, params.doc).pipe(
+              Effect.catchTag("Artifact.FileMissingError", (error) =>
+                Effect.fail(new FileNotFoundError({ path: error.path, message: error.message })),
+              ),
+            )
+          }),
+        ).pipe(mapCommon),
+      ),
+
+    dataPut: (
+      params: { readonly artifactID: Artifact.ID; readonly collection: string; readonly doc: string },
+      query: { readonly location?: { readonly directory?: string } },
+      request: HttpServerRequest.HttpServerRequest,
+    ) =>
+      dataResponse(
+        Effect.gen(function* () {
+          // Refuse an oversized body before reading it; the service checks the exact size of what it reads.
+          if (Number(request.headers["content-length"] ?? 0) > Artifact.DATA_DOC_MAX_BYTES)
+            return yield* new InvalidRequestError({
+              message: `Artifact data documents are limited to ${Artifact.DATA_DOC_MAX_BYTES} bytes`,
+              kind: "artifact_invalid",
+              field: "body",
+            })
+          const text = yield* request.text.pipe(
+            Effect.mapError(() => new InvalidRequestError({ message: "Could not read the request body", kind: "artifact_invalid", field: "body" })),
+          )
+          return yield* inLocation(
+            request,
+            { location: query.location, artifactID: params.artifactID },
+            Effect.gen(function* () {
+              const artifacts = yield* Artifact.Service
+              return yield* artifacts.dataPut(params.artifactID, params.collection, params.doc, text)
+            }),
+          ).pipe(mapCommon)
+        }),
+      ),
   }
 })
+
+// Artifact pages call the data routes from an opaque origin, so every answer, failures included, is readable there.
+const dataHeaders = { "access-control-allow-origin": "*", "cache-control": "no-store" }
+
+const dataStatus: Record<string, number> = {
+  ArtifactNotFoundError: 404,
+  FileNotFoundError: 404,
+  ForbiddenError: 403,
+  InvalidRequestError: 400,
+  LocationNotFoundError: 404,
+}
+
+function dataResponse<A, E>(effect: Effect.Effect<A, E>) {
+  return effect.pipe(
+    Effect.map((body) => HttpServerResponse.jsonUnsafe(body, { status: 200, headers: dataHeaders })),
+    Effect.catch((error: unknown) => {
+      const tag = typeof error === "object" && error !== null && "_tag" in error ? String(error._tag) : "Error"
+      const message = error instanceof Error ? error.message : String(error)
+      return Effect.succeed(
+        HttpServerResponse.jsonUnsafe(
+          { _tag: tag, message },
+          { status: dataStatus[tag] ?? 503, headers: dataHeaders },
+        ),
+      )
+    }),
+  )
+}
+
+/**
+ * Gives an artifact's HTML a `window.opencodeArtifact` before any of its own scripts run. Its `db` saves and reads JSON
+ * documents through the data routes with this artifact's data token, never the server's credential. Requests stay
+ * CORS-simple (token in the query, text/plain body), so the sandboxed page needs no preflight.
+ */
+export function withDataShim(bytes: Uint8Array, artifactID: string, token: string | undefined) {
+  const config = JSON.stringify({ id: artifactID, token: token ?? null }).replaceAll("<", "\\u003c")
+  const script = `<script>(()=>{const c=${config};const m=location.pathname.match(/^(.*?\\/api\\/experimental\\/artifacts\\/)/);const base=(m?m[1]:"/api/experimental/artifacts/")+encodeURIComponent(c.id)+"/data/";const url=(p)=>{const u=new URL(base+p.map(encodeURIComponent).join("/"),location.href);if(c.token)u.searchParams.set("token",c.token);return u};const call=async(p,init)=>{const r=await fetch(url(p),init);const b=await r.json().catch(()=>null);if(!r.ok)throw new Error((b&&b.message)||("HTTP "+r.status));return b};Object.defineProperty(window,"opencodeArtifact",{value:Object.freeze({id:c.id,db:Object.freeze({put:(col,doc,value)=>call([col,doc],{method:"POST",headers:{"content-type":"text/plain"},body:JSON.stringify(value)}),get:(col,doc)=>call([col,doc]).catch((e)=>{if(/not found/i.test(e.message))return null;throw e}),list:(col)=>call([col])})})})})()</script>`
+  const html = new TextDecoder().decode(bytes)
+  const doctype = /^\uFEFF?\s*(?:<!--[\s\S]*?-->\s*)*<!doctype[^>]*>/iu.exec(html)
+  const at = doctype ? doctype[0].length : 0
+  return new TextEncoder().encode(html.slice(0, at) + script + html.slice(at))
+}
 
 function extractViewSubpath(url: string, artifactID: Artifact.ID) {
   const pathname = new URL(url, "http://localhost").pathname

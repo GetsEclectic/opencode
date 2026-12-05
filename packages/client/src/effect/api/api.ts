@@ -2630,6 +2630,54 @@ export type ExperimentalArtifactsDeleteOperation<E = never> = (
   input: ExperimentalArtifactsDeleteInput,
 ) => Effect.Effect<ExperimentalArtifactsDeleteOutput, E>
 
+export type ExperimentalArtifactsDataListInput = {
+  readonly artifactID: Artifact.ID
+  readonly collection: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly token?: string | undefined
+}
+export type ExperimentalArtifactsDataListOutput = ReadonlyArray<{
+  readonly doc: string
+  readonly value: unknown
+  readonly time: { readonly updated: number }
+}>
+export type ExperimentalArtifactsDataListOperation<E = never> = (
+  input: ExperimentalArtifactsDataListInput,
+) => Effect.Effect<ExperimentalArtifactsDataListOutput, E>
+
+export type ExperimentalArtifactsDataGetInput = {
+  readonly artifactID: Artifact.ID
+  readonly collection: string
+  readonly doc: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly token?: string | undefined
+}
+export type ExperimentalArtifactsDataGetOutput = {
+  readonly doc: string
+  readonly value: unknown
+  readonly time: { readonly updated: number }
+}
+export type ExperimentalArtifactsDataGetOperation<E = never> = (
+  input: ExperimentalArtifactsDataGetInput,
+) => Effect.Effect<ExperimentalArtifactsDataGetOutput, E>
+
+export type ExperimentalArtifactsDataPutInput = {
+  readonly artifactID: Artifact.ID
+  readonly collection: string
+  readonly doc: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly token?: string | undefined
+  readonly payload: unknown
+}
+export type ExperimentalArtifactsDataPutOutput = {
+  readonly doc: string
+  readonly value: unknown
+  readonly time: { readonly updated: number }
+}
+export type ExperimentalArtifactsDataPutOperation<E = never> = (
+  input: ExperimentalArtifactsDataPutInput,
+) => Effect.Effect<ExperimentalArtifactsDataPutOutput, E>
+
 export type ExperimentalJobListInput = {
   readonly sessionID?: Session.ID | undefined
   readonly kind?: Job.Kind | undefined
@@ -2899,6 +2947,11 @@ export interface ExperimentalApi<E = never> {
     readonly get: ExperimentalArtifactsGetOperation<E>
     readonly update: ExperimentalArtifactsUpdateOperation<E>
     readonly delete: ExperimentalArtifactsDeleteOperation<E>
+    readonly data: {
+      readonly list: ExperimentalArtifactsDataListOperation<E>
+      readonly get: ExperimentalArtifactsDataGetOperation<E>
+      readonly put: ExperimentalArtifactsDataPutOperation<E>
+    }
   }
   readonly job: { readonly list: ExperimentalJobListOperation<E>; readonly cancel: ExperimentalJobCancelOperation<E> }
   readonly machine: {

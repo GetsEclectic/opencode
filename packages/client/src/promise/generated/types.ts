@@ -5139,6 +5139,36 @@ export type ExperimentalArtifactsViewInput = {
 
 export type ExperimentalArtifactsViewOutput = globalThis.Uint8Array
 
+export type ExperimentalArtifactsDataListInput = {
+  readonly artifactID: string
+  readonly collection: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly token?: string | undefined
+}
+
+export type ExperimentalArtifactsDataListOutput = Array<{ doc: string; value: any; time: { updated: number } }>
+
+export type ExperimentalArtifactsDataGetInput = {
+  readonly artifactID: string
+  readonly collection: string
+  readonly doc: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly token?: string | undefined
+}
+
+export type ExperimentalArtifactsDataGetOutput = { doc: string; value: any; time: { updated: number } }
+
+export type ExperimentalArtifactsDataPutInput = {
+  readonly artifactID: string
+  readonly collection: string
+  readonly doc: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly token?: string | undefined
+  readonly payload: unknown
+}
+
+export type ExperimentalArtifactsDataPutOutput = { doc: string; value: any; time: { updated: number } }
+
 export type ExperimentalJobListInput = {
   readonly sessionID?: string | undefined
   readonly kind?: ("shell" | "subagent" | "image" | "video" | "codemode") | undefined

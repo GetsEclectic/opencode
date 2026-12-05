@@ -214,6 +214,66 @@ describe("experimental.artifacts service and tools", () => {
     }),
   )
 
+  it.live("saves page data beside an artifact, keeps it across updates and drops it on delete", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped("opencode-artifact-data-")).path
+      yield* Effect.gen(function* () {
+        const artifacts = yield* Artifact.Service
+        const created = yield* artifacts.create({ title: "Rulings", files: { "index.html": "<h1>review</h1>" } })
+        const dataDir = Artifact.dataDirectory(path.join(dir, ".data"), created.id)
+
+        expect(yield* artifacts.dataList(created.id, "rulings")).toEqual([])
+        expect(yield* artifacts.dataGet(created.id, "rulings", "q1").pipe(Effect.flip)).toBeInstanceOf(
+          Artifact.FileMissingError,
+        )
+
+        const saved = yield* artifacts.dataPut(created.id, "rulings", "q1", JSON.stringify({ verdict: "accept" }))
+        expect(saved).toMatchObject({ doc: "q1", value: { verdict: "accept" } })
+        expect(JSON.parse(yield* Effect.promise(() => Bun.file(path.join(dataDir, "rulings", "q1.json")).text()))).toEqual({
+          verdict: "accept",
+        })
+        yield* artifacts.dataPut(created.id, "rulings", "q2", "[1,2]")
+        yield* artifacts.dataPut(created.id, "rulings", "q1", JSON.stringify({ verdict: "reject" }))
+        expect((yield* artifacts.dataGet(created.id, "rulings", "q1")).value).toEqual({ verdict: "reject" })
+        expect((yield* artifacts.dataList(created.id, "rulings")).map((doc) => doc.doc).toSorted()).toEqual(["q1", "q2"])
+
+        // Names stay single plain path segments; bodies stay small JSON.
+        for (const [collection, doc] of [
+          ["..", "q"],
+          ["rulings", ".."],
+          ["rulings", "a/b"],
+          ["rulings", ".hidden"],
+          ["", "q"],
+          ["rulings", "x".repeat(65)],
+        ])
+          expect(yield* artifacts.dataPut(created.id, collection, doc, "1").pipe(Effect.flip)).toBeInstanceOf(
+            Artifact.InvalidError,
+          )
+        expect(yield* artifacts.dataPut(created.id, "rulings", "bad", "{nope").pipe(Effect.flip)).toBeInstanceOf(
+          Artifact.InvalidError,
+        )
+        expect(
+          yield* artifacts
+            .dataPut(created.id, "rulings", "big", JSON.stringify("x".repeat(Artifact.DATA_DOC_MAX_BYTES)))
+            .pipe(Effect.flip),
+        ).toBeInstanceOf(Artifact.InvalidError)
+        expect(yield* artifacts.dataList(Artifact.ID.create(), "rulings").pipe(Effect.flip)).toBeInstanceOf(
+          Artifact.NotFoundError,
+        )
+
+        // An update swaps the file directory; the data beside it stays, and the view never serves it.
+        yield* artifacts.update(created.id, { files: { "index.html": "<h1>v2</h1>" } })
+        expect((yield* artifacts.dataGet(created.id, "rulings", "q2")).value).toEqual([1, 2])
+        expect(yield* artifacts.readLocalFile(created.id, "rulings/q2.json").pipe(Effect.flip)).toBeInstanceOf(
+          Artifact.FileMissingError,
+        )
+
+        yield* artifacts.remove(created.id)
+        expect(yield* Effect.promise(() => Bun.file(path.join(dataDir, "rulings", "q2.json")).exists())).toBe(false)
+      }).pipe(Effect.provide(buildLayer(true, dir)))
+    }),
+  )
+
   it.live("applies concurrent updates of the same artifact without racing on rename", () =>
     Effect.gen(function* () {
       const dir = (yield* tmpdirScoped("opencode-artifact-race-")).path
