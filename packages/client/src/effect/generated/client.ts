@@ -286,6 +286,12 @@ import type {
   ExperimentalArtifactsUpdateOutput,
   ExperimentalArtifactsDeleteInput,
   ExperimentalArtifactsDeleteOutput,
+  ExperimentalArtifactsDataListInput,
+  ExperimentalArtifactsDataListOutput,
+  ExperimentalArtifactsDataGetInput,
+  ExperimentalArtifactsDataGetOutput,
+  ExperimentalArtifactsDataPutInput,
+  ExperimentalArtifactsDataPutOutput,
   ExperimentalJobListInput,
   ExperimentalJobListOutput,
   ExperimentalJobCancelInput,
@@ -1865,6 +1871,37 @@ const EndpointExperimentalArtifactsDelete =
       }).pipe(Effect.mapError(mapClientError)),
     )
 
+const EndpointExperimentalArtifactsDataList =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalArtifactsDataListInput) =>
+    preserveEffect<ExperimentalArtifactsDataListOutput>()(
+      raw["artifacts.data.list"]({
+        params: { artifactID: input["artifactID"], collection: input["collection"] },
+        query: { location: input["location"], token: input["token"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
+const EndpointExperimentalArtifactsDataGet =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalArtifactsDataGetInput) =>
+    preserveEffect<ExperimentalArtifactsDataGetOutput>()(
+      raw["artifacts.data.get"]({
+        params: { artifactID: input["artifactID"], collection: input["collection"], doc: input["doc"] },
+        query: { location: input["location"], token: input["token"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
+type ExperimentalArtifactsDataPutRequest = Parameters<RawClient["server.experimental"]["artifacts.data.put"]>[0] & {
+  readonly responseMode?: "decoded-only"
+}
+const EndpointExperimentalArtifactsDataPut =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalArtifactsDataPutInput) =>
+    preserveEffect<ExperimentalArtifactsDataPutOutput>()(
+      raw["artifacts.data.put"]({
+        params: { artifactID: input["artifactID"], collection: input["collection"], doc: input["doc"] },
+        query: { location: input["location"], token: input["token"] },
+        payload: input["payload"],
+      } as ExperimentalArtifactsDataPutRequest).pipe(Effect.mapError(mapClientError)),
+    )
+
 const EndpointExperimentalJobList = (raw: RawClient["server.experimental"]) => (input?: ExperimentalJobListInput) =>
   preserveEffect<ExperimentalJobListOutput>()(
     raw["job.list"]({
@@ -2106,6 +2143,11 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     get: EndpointExperimentalArtifactsGet(raw),
     update: EndpointExperimentalArtifactsUpdate(raw),
     delete: EndpointExperimentalArtifactsDelete(raw),
+    data: {
+      list: EndpointExperimentalArtifactsDataList(raw),
+      get: EndpointExperimentalArtifactsDataGet(raw),
+      put: EndpointExperimentalArtifactsDataPut(raw),
+    },
   },
   job: { list: EndpointExperimentalJobList(raw), cancel: EndpointExperimentalJobCancel(raw) },
   machine: {

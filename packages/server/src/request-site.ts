@@ -5,7 +5,7 @@ import { HttpMiddleware, HttpServerRequest, HttpServerResponse } from "effect/ht
 import { type CorsOptions, isAllowedRequestOrigin } from "./cors"
 
 // Artifact pages render in sandboxed frames, so their own requests come from an opaque origin.
-const ARTIFACT_VIEW = /^\/api\/experimental\/artifacts\/[^/]+\/view(\/|$)/
+const ARTIFACT_VIEW = /^\/api\/experimental\/artifacts\/[^/]+\/(?:view(\/|$)|data\/)/
 
 /**
  * API routes are called by scripts and native clients, not opened as pages from other sites. Browsers label requests

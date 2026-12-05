@@ -67,6 +67,26 @@ export interface LocalFile {
   readonly mime: string
 }
 
+/** One JSON document an artifact page saved through the data routes. */
+export interface DataDoc {
+  readonly doc: string
+  readonly value: unknown
+  readonly time: { readonly updated: number }
+}
+
+/** A data document holds at most this many bytes of JSON. */
+export const DATA_DOC_MAX_BYTES = 64 * 1024
+/** A collection holds at most this many documents. */
+export const DATA_COLLECTION_MAX_DOCS = 1000
+/** Collection and document names: a letter or digit first, then letters, digits, `_`, `-` or `.`; at most 64. */
+const DATA_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u
+
+/**
+ * Where an artifact's saved data lives: beside its files, never inside them, so an update (which swaps the whole file
+ * directory) keeps it and the view route never serves it. Each document is `<collection>/<doc>.json`.
+ */
+export const dataDirectory = (dataRoot: string, id: ID) => path.join(dataRoot, "artifacts", `${id}.data`)
+
 export interface ProviderPrompts {
   readonly defaultProvider: {
     readonly id: ProviderID
@@ -175,6 +195,20 @@ export interface Interface extends State.Transformable<Editor> {
     id: ID,
     subpath?: string,
   ) => Effect.Effect<LocalFile, DisabledError | NotFoundError | FileMissingError | InvalidError>
+  /** Every document in one of the artifact's data collections, oldest update first. Empty when it has none. */
+  readonly dataList: (id: ID, collection: string) => Effect.Effect<readonly DataDoc[], DisabledError | NotFoundError | InvalidError>
+  readonly dataGet: (
+    id: ID,
+    collection: string,
+    doc: string,
+  ) => Effect.Effect<DataDoc, DisabledError | NotFoundError | FileMissingError | InvalidError>
+  /** Saves `json` (JSON text, at most DATA_DOC_MAX_BYTES) as the document, replacing any earlier one. */
+  readonly dataPut: (
+    id: ID,
+    collection: string,
+    doc: string,
+    json: string,
+  ) => Effect.Effect<DataDoc, DisabledError | NotFoundError | InvalidError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Artifact") {}
@@ -224,6 +258,15 @@ const layer = Layer.effect(
 
     const rootDir = path.join(global.data, "artifacts")
     const itemDir = (id: ID) => path.join(rootDir, id)
+    const dataDir = (id: ID) => dataDirectory(global.data, id)
+    const dataTarget = (id: ID, collection: string, doc?: string) =>
+      Effect.gen(function* () {
+        yield* requireEnabled()
+        yield* requireRecord(id)
+        yield* dataSegment(collection, "collection")
+        if (doc !== undefined) yield* dataSegment(doc, "doc")
+        return { dir: path.join(dataDir(id), collection) }
+      })
     const requireRecord = (id: ID) =>
       loadProjectRecord(kv, id, location.project.id).pipe(
         Effect.flatMap((existing) =>
@@ -441,6 +484,8 @@ const layer = Layer.effect(
             .pipe(Effect.mapError((cause) => new ProviderError({ providerID: provider.id, cause })))
         }
         yield* kv.remove(ItemPrefix + id)
+        // Saved data belongs to the artifact, whichever provider hosts its files.
+        yield* Effect.promise(() => fs.rm(dataDir(id), { recursive: true, force: true }))
       }),
       readLocalFile: Effect.fn("Artifact.readLocalFile")(function* (id, subpath) {
         yield* requireEnabled()
@@ -463,6 +508,47 @@ const layer = Layer.effect(
         const bytes = yield* Effect.promise(() => fs.readFile(target).then((buf) => new Uint8Array(buf)))
         return { bytes, mime: detectFileMime(requested, bytes) }
       }),
+      dataList: Effect.fn("Artifact.dataList")(function* (id, collection) {
+        const { dir } = yield* dataTarget(id, collection)
+        return yield* Effect.promise(() => readDataCollection(dir))
+      }),
+      dataGet: Effect.fn("Artifact.dataGet")(function* (id, collection, doc) {
+        const { dir } = yield* dataTarget(id, collection, doc)
+        const found = yield* Effect.promise(() => readDataDoc(dir, doc))
+        if (!found) return yield* new FileMissingError({ artifactID: id, path: `${collection}/${doc}` })
+        return found
+      }),
+      dataPut: Effect.fn("Artifact.dataPut")(function* (id, collection, doc, json) {
+        const { dir } = yield* dataTarget(id, collection, doc)
+        const bytes = encoder.encode(json)
+        if (bytes.length > DATA_DOC_MAX_BYTES)
+          return yield* new InvalidError({
+            reason: `Artifact data document is ${bytes.length} bytes; the limit is ${DATA_DOC_MAX_BYTES}`,
+            field: "body",
+          })
+        const value = yield* Effect.try({
+          try: () => JSON.parse(json) as unknown,
+          catch: () => new InvalidError({ reason: "Artifact data document must be JSON", field: "body" }),
+        })
+        return yield* lockFor(id).withPermit(
+          Effect.gen(function* () {
+            const file = path.join(dir, `${doc}.json`)
+            const exists = yield* Effect.promise(() =>
+              fs
+                .stat(file)
+                .then((stat) => stat.isFile())
+                .catch(() => false),
+            )
+            if (!exists && (yield* Effect.promise(() => countDataDocs(dir))) >= DATA_COLLECTION_MAX_DOCS)
+              return yield* new InvalidError({
+                reason: `Artifact data collection ${collection} already holds ${DATA_COLLECTION_MAX_DOCS} documents`,
+                field: "doc",
+              })
+            const updated = yield* Effect.promise(() => writeDataDoc(dir, file, bytes))
+            return { doc, value, time: { updated } } satisfies DataDoc
+          }),
+        )
+      }),
     })
   }),
 )
@@ -472,6 +558,59 @@ export const node = makeLocationNode({
   layer,
   deps: [Bus.node, Flag.node, Global.node, KV.node, Location.node, Session.node],
 })
+
+function dataSegment(value: string, field: "collection" | "doc") {
+  return DATA_SEGMENT.test(value)
+    ? Effect.void
+    : Effect.fail(
+        new InvalidError({
+          reason: `Artifact data ${field} must be 1-64 letters, digits, "_", "-" or ".", starting with a letter or digit`,
+          field,
+        }),
+      )
+}
+
+async function readDataDoc(dir: string, doc: string): Promise<DataDoc | undefined> {
+  const file = path.join(dir, `${doc}.json`)
+  const read = await Promise.all([fs.readFile(file, "utf8"), fs.stat(file)]).catch(() => undefined)
+  if (!read) return undefined
+  try {
+    return { doc, value: JSON.parse(read[0]) as unknown, time: { updated: Math.floor(read[1].mtimeMs) } }
+  } catch {
+    return undefined
+  }
+}
+
+async function readDataCollection(dir: string) {
+  const names = await fs.readdir(dir).catch(() => [] as string[])
+  const docs = await Promise.all(
+    names
+      .filter((name) => name.endsWith(".json") && DATA_SEGMENT.test(name.slice(0, -5)))
+      .map((name) => readDataDoc(dir, name.slice(0, -5))),
+  )
+  return docs
+    .filter((doc) => doc !== undefined)
+    .toSorted((a, b) => a.time.updated - b.time.updated || a.doc.localeCompare(b.doc))
+}
+
+async function countDataDocs(dir: string) {
+  const names = await fs.readdir(dir).catch(() => [] as string[])
+  return names.filter((name) => name.endsWith(".json")).length
+}
+
+/** Writes beside the target and renames over it, so a reader never sees half a document. Returns the new mtime. */
+async function writeDataDoc(dir: string, file: string, bytes: Uint8Array) {
+  await fs.mkdir(dir, { recursive: true })
+  const staging = `${file}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(staging, bytes)
+    await fs.rename(staging, file)
+  } catch (err) {
+    await fs.rm(staging, { force: true }).catch(() => undefined)
+    throw err
+  }
+  return Math.floor((await fs.stat(file)).mtimeMs)
+}
 
 function encodeStringFiles(files: Readonly<Record<string, string>>) {
   return Object.fromEntries(Object.entries(files).map(([filePath, content]) => [filePath, encoder.encode(content)]))
