@@ -98,6 +98,7 @@ import { CodeModeAgents } from "../codemode/agents.js"
 import { TodoTool } from "../tool/plugin/todo.js"
 import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
+import { UsageLimits } from "../usage-limits.js"
 import { WebFetchTool } from "../tool/plugin/webfetch.js"
 import { WebSearchTool } from "../tool/plugin/websearch.js"
 import { WellKnown } from "../wellknown.js"
@@ -112,6 +113,7 @@ import { ForkNoticePlugin } from "./fork-notice.js"
 import { HomeMemoryPlugin } from "./home-memory.js"
 import { PlanPlugin } from "./plan.js"
 import { GoalPlugin } from "./goal.js"
+import { QuotaPlugin } from "./quota.js"
 import { ModelsDevPlugin } from "./models-dev.js"
 import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
 import { ProviderPlugins } from "./provider.js"
@@ -188,6 +190,7 @@ const nodes = [
   SkillDiscovery.node,
   Tool.node,
   ToolOutput.node,
+  UsageLimits.node,
   Watcher.node,
   WellKnown.node,
   VideoGeneration.node,
@@ -274,6 +277,7 @@ const post = [
   DynamicProviderPlugin,
   ConfigObservers.websearch,
   ConfigPolicyPlugin.Plugin,
+  QuotaPlugin.Plugin,
 ] as const satisfies readonly InternalPlugin[]
 
 // Repository config must not switch off policy enforcement or the Console connection that delivers

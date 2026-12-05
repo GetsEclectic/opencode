@@ -1,0 +1,9 @@
+[data-component="quota-dialog"] {
+  --quota-reached: var(--v2-red-900);
+  --quota-warn: var(--v2-amber-700, var(--v2-state-fg-warning, var(--v2-background-bg-inverse)));
+}
+
+[data-color-scheme="dark"] [data-component="quota-dialog"] {
+  --quota-reached: var(--v2-state-fg-danger);
+  --quota-warn: var(--v2-state-fg-warning, var(--v2-background-bg-inverse));
+}

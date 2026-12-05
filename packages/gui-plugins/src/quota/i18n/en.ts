@@ -1,0 +1,18 @@
+export default {
+  title: "Provider quotas",
+  commandTitle: "View provider quotas",
+  commandDescription: "See live usage quotas and reset windows across all connected providers",
+  headerTooltip: "View provider quotas (/quota)",
+  activeBadge: "Current",
+  refresh: "Refresh",
+  refreshing: "Refreshing…",
+  retry: "Try again",
+  updatedAt: "Updated {{time}}",
+  usedPercent: "{{percent}}% used",
+  resetsIn: "Resets in {{duration}}",
+  limited: "Limit reached",
+  emptyTitle: "No connected providers",
+  emptyBody: "Connect a provider with /connect to view its usage quotas here.",
+  errorTitle: "Could not load provider quotas",
+  noServer: "Connect to an OpenCode server to check provider quotas.",
+}
