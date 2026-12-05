@@ -78,6 +78,11 @@ Each turn sends the agent the user messages since its last reply: their text and
 agent says it accepts them, and as a note that one was attached otherwise. A linked image the agent cannot fetch is sent
 as its link.
 
+A request outside the session's conversation, such as a compaction summary or a title, runs in a fresh CLI session that
+has seen nothing, so it is sent the whole request as text: its system instructions, every earlier message with its tool
+calls and results, then the last user message as the task. Only the agent's last message is kept for these requests,
+because the agent sometimes takes another step after answering and writes the answer again.
+
 The CLI's conversation id is stored per OpenCode session, so after the CLI or the server restarts the next turn
 resumes the conversation with `session/resume`, and starts a new one when the CLI no longer has it.
 
