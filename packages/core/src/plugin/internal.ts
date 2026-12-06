@@ -90,6 +90,7 @@ import { AutomationTools } from "../tool/plugin/automation.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { CancelTool } from "../tool/plugin/cancel.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
+import { SessionSendTool } from "../tool/plugin/session-send.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
@@ -244,6 +245,7 @@ const pre = [
   MachineTools.Plugin,
   SessionInterruptTool.Plugin,
   SessionSearchTools.Plugin,
+  SessionSendTool.Plugin,
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
