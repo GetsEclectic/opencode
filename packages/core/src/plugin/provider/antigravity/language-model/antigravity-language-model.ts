@@ -57,6 +57,16 @@ export class Model implements LanguageModelV3 {
       slug: typeof settings?.slug === "string" ? settings.slug : undefined,
       effort: typeof settings?.effort === "string" ? settings.effort : undefined,
       prompt: readPrompt(options, kind),
+      ...(sessionID !== undefined && kind === "compaction"
+        ? {
+            history: (seen?: readonly string[]) =>
+              Fingerprint.groups(
+                options.prompt,
+                (seen ?? []).map((hash) => ({ hash })),
+              ).map((group) => group.hash),
+            inline: readTrailing(options.prompt),
+          }
+        : {}),
       ...(primary
         ? {
             history: (seen?: readonly string[]) =>
@@ -136,6 +146,16 @@ export function readPrompt(
 ): AntigravityACP.PromptPart[] {
   if (kind !== undefined && kind !== "primary") return readRequest(options.prompt)
   return readLatest(options.prompt)
+}
+
+/** The user messages after the last reply, oldest first, as one prompt. */
+function readTrailing(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {
+  const start = prompt.findLastIndex((message) => message.role !== "user" && message.role !== "system") + 1
+  const parts = prompt
+    .slice(start)
+    .filter((message) => message.role === "user")
+    .flatMap((message) => readLatest([message]).filter((part) => part.kind !== "text" || part.text !== "[continue]"))
+  return parts.length > 0 ? parts : readLatest(prompt)
 }
 
 /** Whether any message other than the system prompt comes before the latest user message. */

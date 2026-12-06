@@ -666,6 +666,113 @@ describe("AntigravitySession", () => {
       }),
   )
 
+  it.effect("writes a compaction in the conversation that holds the history, then moves on", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions()
+      const step = (history: string[]) => ({
+        ...turn("ses_a"),
+        prompt: [{ kind: "text" as const, text: "latest" }],
+        history: () => history,
+        ...(history.length > 1 ? { seed: () => [{ kind: "text" as const, text: "whole history" }] } : {}),
+      })
+      const compaction = (history: string[]) => ({
+        ...turn("ses_a"),
+        kind: "compaction",
+        prompt: [{ kind: "text" as const, text: "transcript and summary prompt" }],
+        history: () => history,
+        inline: [{ kind: "text" as const, text: "summary prompt" }],
+      })
+      // With no conversation yet, a compaction runs in one of its own.
+      await session.run(compaction(["u0", "p"]), () => {}, signal)
+      await session.run(step(["u1"]), () => {}, signal)
+      await session.run(step(["u1", "a1", "u2"]), () => {}, signal)
+      await session.run(compaction(["u1", "a1", "u2", "a2", "p"]), () => {}, signal)
+      // The summary replaced the history, and the spent conversation is not continued.
+      await session.run(
+        { ...step(["summary+u3"]), seed: () => [{ kind: "text" as const, text: "whole history" }] },
+        () => {},
+        signal,
+      )
+      expect(clis[0].calls).toEqual([
+        "new cli1-s1",
+        "prompt cli1-s1",
+        "close cli1-s1",
+        "new cli1-s2",
+        "prompt cli1-s2",
+        "prompt cli1-s2",
+        "prompt cli1-s2",
+        "close cli1-s2",
+        "new cli1-s3",
+        "prompt cli1-s3",
+      ])
+      expect(clis[0].sent).toEqual([
+        "transcript and summary prompt",
+        "latest",
+        "latest",
+        "summary prompt",
+        "whole history",
+      ])
+    }),
+  )
+
+  it.effect("falls back to a fresh conversation when the history moved on", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions()
+      await session.run(
+        { ...turn("ses_a"), prompt: [{ kind: "text" as const, text: "latest" }], history: () => ["u1", "a1", "u2"] },
+        () => {},
+        signal,
+      )
+      // A background summary covers an earlier prefix, which the conversation's history does not match.
+      await session.run(
+        {
+          ...turn("ses_a"),
+          kind: "compaction",
+          prompt: [{ kind: "text" as const, text: "transcript and summary prompt" }],
+          history: () => ["u1", "p"],
+          inline: [{ kind: "text" as const, text: "summary prompt" }],
+        },
+        () => {},
+        signal,
+      )
+      expect(clis[0].sent).toEqual(["latest", "transcript and summary prompt"])
+      expect(clis[0].calls).toEqual(["new cli1-s1", "prompt cli1-s1", "new cli1-s2", "prompt cli1-s2", "close cli1-s2"])
+    }),
+  )
+
+  it.effect("gives a compaction its trailing user messages to send inline", () =>
+    Effect.promise(async () => {
+      let seen: AntigravitySession.Request | undefined
+      const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+        run: async (request) => {
+          seen = request
+          return { stopReason: "end_turn", usage: undefined, context: undefined }
+        },
+      })
+      const result = await model.doStream({
+        headers: {
+          [AntigravityLanguageModel.SESSION_HEADER]: "ses_a",
+          [AntigravityLanguageModel.KIND_HEADER]: "compaction",
+        },
+        prompt: [
+          { role: "system", content: "OpenCode tool instructions" },
+          { role: "user", content: [{ type: "text", text: "first" }] },
+          { role: "assistant", content: [{ type: "text", text: "answer" }] },
+          { role: "user", content: [{ type: "text", text: "pending question" }] },
+          { role: "user", content: [{ type: "text", text: "summary prompt" }] },
+        ],
+      })
+      const reader = result.stream.getReader()
+      while (!(await reader.read()).done) {}
+      expect(seen?.inline).toEqual([
+        { kind: "text", text: "pending question" },
+        { kind: "text", text: "summary prompt" },
+      ])
+      expect(seen?.history?.()).toHaveLength(3)
+      expect(seen?.seed).toBeUndefined()
+    }),
+  )
+
   it.effect("checks the agent's permission requests against the turn's OpenCode session", () =>
     Effect.promise(async () => {
       const checks: AntigravitySession.PermissionCheck[] = []
