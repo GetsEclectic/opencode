@@ -20,6 +20,10 @@ export class Info extends Schema.Class<Info>("Config.Compaction")({
       "Write the summary in the background as the session nears automatic compaction, so it does not wait for one (default: true). A summary that is never used still costs tokens.",
   }),
   keep: Keep.pipe(optional),
+  threshold: NonNegativeInt.pipe(optional).annotate({
+    description:
+      "Compact automatically once a session's context reaches this many tokens, on every model, or sooner when the buffer below a smaller window says so. Unset compacts by the buffer alone.",
+  }),
   buffer: Schema.Union([Percent, NonNegativeInt]).pipe(optional).annotate({
     description:
       'Room kept free below the model\'s context window before automatic compaction, as a share of the window from "1%" to "99%", such as "20%" to compact at 80% full. A token count is also accepted.',

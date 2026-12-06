@@ -45,6 +45,8 @@ export type Settings = {
   auto: boolean
   /** Room kept free below the model's limits before compacting: a share such as "20%", or tokens. Unset keeps 15%, and at least 16k, free. */
   buffer?: number | string
+  /** Context size, in tokens, at which automatic compaction starts on any model, unless the buffer starts it sooner. */
+  threshold?: number
   /** Tokens of recent conversation kept verbatim beside the summary. */
   keep: number
   /** Summarize in the background as the context nears the threshold, so automatic compaction can swap it in. */
@@ -310,10 +312,7 @@ export const layer = Layer.effect(
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
       // The provider keeps the conversation itself, so a summary would cost a full pass and change nothing it sees.
       if (trigger.reason !== "manual" && context.model.compaction?.type === "none") return { status: "skipped" }
-      if (
-        trigger.reason === "auto" &&
-        !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
-      )
+      if (trigger.reason === "auto" && !due(context, triggerAt(context.model.limit, settings), trigger.estimate))
         return { status: "skipped" }
       const held = precomputed.get(context.session.id)
       precomputed.delete(context.session.id)
@@ -364,7 +363,7 @@ export const layer = Layer.effect(
       if (context.model.compaction?.type === "native" || context.model.compaction?.type === "none") return
       // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
       // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
-      const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+      const ceiling = triggerAt(context.model.limit, settings)
       const estimate = given ?? estimatePrompt(context)
       const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
       const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
@@ -1204,6 +1203,10 @@ export const estimatePrompt = (context: SessionContext.Loaded): Estimate => {
  * `RESERVE_MIN` when that is more. A summary request that must be shrunk is aimed at the same size. A window too small
  * to give up `RESERVE_MIN` keeps `RESERVE_SHARE`.
  */
+/** The context size at which automatic compaction starts. The summary request itself may still use the whole window. */
+const triggerAt = (limit: SessionContext.Loaded["model"]["limit"], settings: Pick<Settings, "buffer" | "threshold">) =>
+  Math.min(calculateCeiling(limit, settings.buffer), settings.threshold ?? Number.POSITIVE_INFINITY)
+
 const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer: Settings["buffer"]) => {
   // With no window at all, only a provider rejection can limit the request.
   const window = inputWindow(limit)

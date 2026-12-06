@@ -85,10 +85,13 @@ kept, because the agent sometimes takes another step after answering and writes 
 Sending such a request only its last user message left compaction summarizing an empty conversation, with "(none)" in
 every section of the checkpoint.
 
-The provider sets `compaction: { type: "none" }`, so OpenCode never compacts these sessions on its own. A summary
-never reached the agent: the next turn still sends only the latest message to the same CLI conversation, which keeps
-its full history, so each automatic compaction re-read the whole transcript and changed nothing. In one session the
-turn after a compaction still reported 359k tokens of context. A user can still compact by hand.
+Each turn of a session's conversation carries a fingerprint of every message group in its history. When the
+conversation does not hold that history, because the CLI restarted or OpenCode rewrote it with a compaction or an
+undo, the session moves to a new CLI conversation that is sent the whole history once, as a transcript without
+OpenCode's instructions. Before this, a compaction's summary never reached the agent, which kept the old conversation
+(one session still reported 359k tokens of context on the turn after a compaction), and a restarted CLI started over
+with only the latest message. The CLI's own `AGY_CLI_AUTO_COMPACT_OVERRIDE` did not compact a conversation driven
+over ACP in a test, so OpenCode's compaction is the one that keeps it in bounds.
 
 Images go as ACP image content when the
 agent says it accepts them, and as a note that one was attached otherwise. A linked image the agent cannot fetch is sent

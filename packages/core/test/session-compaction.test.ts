@@ -474,6 +474,18 @@ it.effect("auto compaction estimates current content against the buffered prompt
       }),
     )
 
+    // A threshold starts compaction at the same context size on every model, unless the buffer starts it sooner.
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* compaction.transform((editor) => editor.configure({ threshold: 400_000 }))
+        const large = { context: 1_000_000, output: 64_000 }
+        expect(yield* due(input(399_999, large))).toBe(false)
+        expect(yield* due(input(400_000, large))).toBe(true)
+        expect(yield* due(input(400_000, { context: 0, output: 0 }))).toBe(true)
+        expect(yield* due(input(84_000, contextLimited))).toBe(true)
+      }),
+    )
+
     const assistant = input(89_000, contextLimited).messages[0]
     const tool = SessionMessage.AssistantTool.make({
       type: "tool",
