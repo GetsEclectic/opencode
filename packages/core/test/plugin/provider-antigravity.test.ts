@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Effect } from "effect"
+import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk"
 import type { AntigravityACP } from "@opencode/core/plugin/provider/antigravity/antigravity/acp"
 import { AntigravityCatalog } from "@opencode/core/plugin/provider/antigravity/antigravity/catalog"
@@ -9,6 +10,7 @@ import { AntigravityProvider } from "@opencode/core/plugin/provider/antigravity/
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import type { Context } from "@opencode/plugin/effect/plugin"
+import { Fingerprint } from "@opencode/core/plugin/provider/claude-agent/sync/fingerprint"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
 
@@ -308,7 +310,8 @@ describe("AntigravityCatalog", () => {
       expect(parts[1]).toEqual({ kind: "text", text: "Write the checkpoint summary." })
       const lead = parts[0]
       if (lead.kind !== "text") throw new Error("expected text")
-      expect(lead.text).toContain("<instructions>\nyou are an agent\n</instructions>")
+      // The summary prompt asks it to leave OpenCode's instructions out, so they are not sent.
+      expect(lead.text).not.toContain("you are an agent")
       expect(lead.text).toContain("[User]: fix the flaky test in foo.ts")
       expect(lead.text).toContain('[Assistant]: Looking at foo.ts\n[tool call read]: {"path":"foo.ts"}')
       expect(lead.text).toContain("[Tool]: [tool result read]: export const x = 1")
@@ -921,12 +924,16 @@ describe("AntigravitySession", () => {
         history: () => history,
         ...(history.length > 1 ? { seed: () => [{ kind: "text" as const, text: "whole history" }] } : {}),
       })
+      const inlined: Array<readonly string[]> = []
       const compaction = (history: string[]) => ({
         ...turn("ses_a"),
         kind: "compaction",
         prompt: [{ kind: "text" as const, text: "transcript and summary prompt" }],
         history: () => history,
-        inline: [{ kind: "text" as const, text: "summary prompt" }],
+        inline: (seen: readonly string[]) => {
+          inlined.push(seen)
+          return [{ kind: "text" as const, text: "summary prompt" }]
+        },
       })
       // With no conversation yet, a compaction runs in one of its own.
       await session.run(compaction(["u0", "p"]), () => {}, signal)
@@ -958,6 +965,8 @@ describe("AntigravitySession", () => {
         "summary prompt",
         "whole history",
       ])
+      // The turn is built from what the conversation had seen before it.
+      expect(inlined).toEqual([["u1", "a1", "u2"]])
     }),
   )
 
@@ -976,7 +985,7 @@ describe("AntigravitySession", () => {
           kind: "compaction",
           prompt: [{ kind: "text" as const, text: "transcript and summary prompt" }],
           history: () => ["u1", "p"],
-          inline: [{ kind: "text" as const, text: "summary prompt" }],
+          inline: () => [{ kind: "text" as const, text: "summary prompt" }],
         },
         () => {},
         signal,
@@ -986,36 +995,112 @@ describe("AntigravitySession", () => {
     }),
   )
 
-  it.effect("gives a compaction its trailing user messages to send inline", () =>
+  it.effect("sends a compaction's pending messages inline as conversation, with the summary prompt as the task", () =>
     Effect.promise(async () => {
-      let seen: AntigravitySession.Request | undefined
+      const requests: AntigravitySession.Request[] = []
       const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
         run: async (request) => {
-          seen = request
+          requests.push(request)
           return { stopReason: "end_turn", usage: undefined, context: undefined }
         },
       })
-      const result = await model.doStream({
-        headers: {
-          [AntigravityLanguageModel.SESSION_HEADER]: "ses_a",
-          [AntigravityLanguageModel.KIND_HEADER]: "compaction",
-        },
-        prompt: [
-          { role: "system", content: "OpenCode tool instructions" },
-          { role: "user", content: [{ type: "text", text: "first" }] },
-          { role: "assistant", content: [{ type: "text", text: "answer" }] },
-          { role: "user", content: [{ type: "text", text: "pending question" }] },
-          { role: "user", content: [{ type: "text", text: "summary prompt" }] },
+      const send = async (prompt: LanguageModelV3Prompt, kind = "compaction") => {
+        const result = await model.doStream({
+          headers: {
+            [AntigravityLanguageModel.SESSION_HEADER]: "ses_a",
+            [AntigravityLanguageModel.KIND_HEADER]: kind,
+          },
+          prompt,
+        })
+        const reader = result.stream.getReader()
+        while (!(await reader.read()).done) {}
+        return requests.at(-1)!
+      }
+      const text = (value: string) => ({ role: "user" as const, content: [{ type: "text" as const, text: value }] })
+      const history: LanguageModelV3Prompt = [
+        { role: "system", content: "OpenCode tool instructions" },
+        text("first"),
+        { role: "assistant", content: [{ type: "text", text: "answer" }] },
+      ]
+      // The primary turn that sent "first" is all the conversation was told; the agent wrote "answer" itself.
+      const seen = Fingerprint.groups(history.slice(0, 2)).map((group) => group.hash)
+
+      // A question that arrived as the compaction started is conversation to carry forward, not the task.
+      const first = await send([...history, text("What should we do next?"), text("SUMMARY PROMPT")])
+      const parts = first.inline?.(seen)
+      expect(parts).toHaveLength(2)
+      expect(parts?.[1]).toEqual({ kind: "text", text: "SUMMARY PROMPT" })
+      const lead = parts?.[0]
+      if (lead?.kind !== "text") throw new Error("expected text")
+      expect(lead.text).toContain("<pending-messages>\n[User]: What should we do next?\n</pending-messages>")
+      expect(lead.text).toContain("not requests to act on now")
+      expect(lead.text).not.toContain("SUMMARY PROMPT")
+      expect(first.history?.(seen)).toHaveLength(3)
+      expect(first.seed).toBeUndefined()
+
+      // The retry's conversation already holds the question, the summary prompt and the missed reply, so only the
+      // reminder goes.
+      const held = first.history!(seen)
+      const retry = await send([...history, text("What should we do next?"), text("SUMMARY PROMPT"), text("NUDGE")])
+      expect(retry.history?.(held).slice(0, held.length)).toEqual([...held])
+      expect(retry.inline?.(held)).toEqual([{ kind: "text", text: "NUDGE" }])
+
+      // With nothing pending, the summary prompt goes alone.
+      const plain = await send([...history, text("SUMMARY PROMPT")])
+      expect(plain.inline?.(seen)).toEqual([{ kind: "text", text: "SUMMARY PROMPT" }])
+    }),
+  )
+
+  it.effect("leaves OpenCode's instructions out of a fresh compaction transcript", () =>
+    Effect.sync(() => {
+      const prompt: LanguageModelV3Prompt = [
+        { role: "system", content: "OpenCode tool instructions" },
+        { role: "user", content: [{ type: "text", text: "first" }] },
+        { role: "assistant", content: [{ type: "text", text: "answer" }] },
+        { role: "user", content: [{ type: "text", text: "SUMMARY PROMPT" }] },
+      ]
+      const compaction = AntigravityLanguageModel.readPrompt({ prompt }, "compaction")
+      expect(compaction.at(-1)).toEqual({ kind: "text", text: "SUMMARY PROMPT" })
+      const lead = compaction[0]
+      if (lead.kind !== "text") throw new Error("expected text")
+      expect(lead.text).toContain("[User]: first")
+      expect(lead.text).not.toContain("OpenCode tool instructions")
+      const title = AntigravityLanguageModel.readPrompt({ prompt }, "title")[0]
+      if (title.kind !== "text") throw new Error("expected text")
+      expect(title.text).toContain("OpenCode tool instructions")
+    }),
+  )
+
+  it.effect("keeps the opening checkpoint when an oversized history is capped", () =>
+    Effect.sync(() => {
+      const encoder = new TextEncoder()
+      const turns = Array.from({ length: 44 }, (_, index) => ({
+        role: index % 2 === 0 ? ("assistant" as const) : ("user" as const),
+        content: [{ type: "text" as const, text: `TURN_${String(index).padStart(2, "0")} ${"x".repeat(10_000)}` }],
+      }))
+      const parts = AntigravityLanguageModel.readRequest(
+        [
+          {
+            role: "user",
+            content: [{ type: "text", text: `<conversation-checkpoint>\nCHECKPOINT_MARK ${"c".repeat(20_000)}` }],
+          },
+          ...turns,
+          { role: "user", content: [{ type: "text", text: "SUMMARY PROMPT" }] },
         ],
-      })
-      const reader = result.stream.getReader()
-      while (!(await reader.read()).done) {}
-      expect(seen?.inline).toEqual([
-        { kind: "text", text: "pending question" },
-        { kind: "text", text: "summary prompt" },
-      ])
-      expect(seen?.history?.()).toHaveLength(3)
-      expect(seen?.seed).toBeUndefined()
+        { instructions: false },
+      )
+      const total = parts.reduce(
+        (sum, part) => sum + (part.kind === "text" ? encoder.encode(part.text).byteLength : 0),
+        0,
+      )
+      expect(total).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_REQUEST_BYTES)
+      expect(parts.at(-1)).toEqual({ kind: "text", text: "SUMMARY PROMPT" })
+      const lead = parts[0]
+      if (lead.kind !== "text") throw new Error("expected text")
+      expect(lead.text).toContain("CHECKPOINT_MARK")
+      expect(lead.text.indexOf("CHECKPOINT_MARK")).toBeLessThan(lead.text.indexOf("[earlier conversation omitted]"))
+      expect(lead.text).toContain("TURN_43")
+      expect(lead.text).not.toContain("TURN_00")
     }),
   )
 

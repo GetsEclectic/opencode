@@ -99,6 +99,7 @@ import {
   Scope,
   Stream,
   Tracer,
+  Logger,
 } from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, desc, eq, sql } from "drizzle-orm"
@@ -3313,6 +3314,34 @@ describe("SessionRunnerLLM", () => {
       )
     }
   }
+
+  // Compaction runs on the runner's own fibers, which see only the loggers the layer was built with.
+  const logged: unknown[] = []
+  testEffect(
+    Layer.provideMerge(
+      layer,
+      Logger.layer([Logger.make((entry) => logged.push(entry.message))], { mergeWithExisting: true }),
+    ),
+  ).effect("compaction logs the start of each reply that misses the template", () =>
+    Effect.gen(function* () {
+      const s = yield* setup
+      yield* s.llm.push(TestLLM.text("Earlier answer", "logged-history"))
+      yield* s.runPrompt("Earlier question")
+      const answer = `Here is what I think we should do next. ${"x".repeat(1_000)}`
+      yield* s.llm.push(TestLLM.text(answer, "missed-1"), TestLLM.text("Still not a summary", "missed-2"))
+      yield* s.session.compact({ sessionID })
+      yield* s.resume
+      const warnings = logged
+        .map((message) => (Array.isArray(message) ? message : [message]))
+        .filter((parts) => parts[0] === "compaction reply missed the summary template")
+        .map((parts) => parts[1] as Record<string, unknown>)
+      expect(warnings.map((warning) => warning.attempt)).toEqual([1, 2])
+      expect(warnings[0]).toMatchObject({ sessionID, length: answer.length, background: false })
+      expect(String(warnings[0].model)).toContain("/")
+      expect(warnings[0].reply).toBe(answer.slice(0, 500))
+      expect(warnings[1].reply).toBe("Still not a summary")
+    }),
+  )
 
   scenario("waits for plugin activation before each step and tool call", function* (s) {
     const waits: Array<[number, number]> = []

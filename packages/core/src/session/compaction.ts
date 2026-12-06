@@ -538,6 +538,17 @@ export const layer = Layer.effect(
       // text. An overflow already proved the count low, so it keeps the character estimate.
       const measured = trigger.reason === "overflow" ? undefined : measuredPrompt({ ...context, messages })
 
+      // A reply that misses the template is otherwise never stored, so its start is logged to show what the model did.
+      const rejected = (attempt: number, text: string) =>
+        Effect.logWarning("compaction reply missed the summary template", {
+          sessionID: context.session.id,
+          model: `${context.model.ref.providerID}/${context.model.ref.id}`,
+          attempt,
+          background: background !== undefined,
+          length: text.length,
+          reply: text.trim().slice(0, 500),
+        })
+
       // Hooks saw the request without the summary prompt, so it is appended here. A reply that ignores the
       // template gets one reminder before it counts as a failure.
       const send = (request: LLMRequest, size?: Estimate) =>
@@ -549,6 +560,7 @@ export const layer = Layer.effect(
           )
           const reply = yield* stream(context, prompted, prepared.options, background)
           if (filled(reply.text)) return reply
+          yield* rejected(1, reply.text)
 
           const nudged = fitOutput(
             { ...prompted, messages: [...prompted.messages, Message.user(NUDGE)] },
@@ -557,6 +569,7 @@ export const layer = Layer.effect(
           )
           const retry = yield* stream(context, nudged, prepared.options, background)
           if (filled(retry.text)) return retry
+          yield* rejected(2, retry.text)
           return yield* Effect.fail<Failure>({
             error: {
               type: "compaction.failed",

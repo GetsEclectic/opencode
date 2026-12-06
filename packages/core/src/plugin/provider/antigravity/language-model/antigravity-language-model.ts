@@ -27,6 +27,8 @@ const encoder = new TextEncoder()
 const TOOL_TRUNCATED = "\n...[truncated]"
 const ENTRY_TRUNCATED = "\n...[truncated]\n"
 const OMITTED_HISTORY = "[earlier conversation omitted]"
+/** How a compacted history's opening checkpoint appears in a transcript. */
+const CHECKPOINT_ENTRY = "[User]: <conversation-checkpoint>"
 
 export interface Dependencies {
   readonly run: (
@@ -73,7 +75,7 @@ export class Model implements LanguageModelV3 {
                 options.prompt,
                 (seen ?? []).map((hash) => ({ hash })),
               ).map((group) => group.hash),
-            inline: readTrailing(options.prompt),
+            inline: (seen?: readonly string[]) => readInline(options.prompt, seen ?? []),
           }
         : {}),
       ...(primary
@@ -144,7 +146,9 @@ export class Model implements LanguageModelV3 {
  *
  * Any other request, such as a compaction summary or a title, runs in a fresh CLI conversation that
  * has seen nothing, so it is sent the whole request as one transcript: its instructions, every
- * message, then the task. Sending only the task would leave a summary nothing to summarize.
+ * message, then the task. Sending only the task would leave a summary nothing to summarize. A
+ * compaction leaves OpenCode's instructions out: its prompt asks the summary to omit them, and they
+ * would take most of the bytes the CLI accepts, which the history needs.
  *
  * A primary turn in a conversation that has not seen the history, after a restart or a compaction,
  * is sent the same transcript without OpenCode's instructions instead (see `AntigravitySession`).
@@ -153,18 +157,47 @@ export function readPrompt(
   options: Pick<LanguageModelV3CallOptions, "prompt">,
   kind?: string,
 ): AntigravityACP.PromptPart[] {
+  if (kind === "compaction") return readRequest(options.prompt, { instructions: false })
   if (kind !== undefined && kind !== "primary") return readRequest(options.prompt)
   return readLatest(options.prompt)
 }
 
-/** The user messages after the last reply, oldest first, as one prompt. */
-function readTrailing(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {
-  const start = prompt.findLastIndex((message) => message.role !== "user" && message.role !== "system") + 1
-  const parts = prompt
-    .slice(start)
-    .filter((message) => message.role === "user")
-    .flatMap((message) => readLatest([message]).filter((part) => part.kind !== "text" || part.text !== "[continue]"))
-  return parts.length > 0 ? parts : readLatest(prompt)
+/**
+ * A compaction's turn in the conversation that holds the history, given the fingerprints of what
+ * that conversation has seen.
+ *
+ * Only what the conversation has not seen goes: the user messages after the agent's last reply that
+ * no earlier turn sent. The last of them is the task, the summary prompt or its reminder. Any before
+ * it, such as a question that arrived as the compaction started or an instruction update, are sent as
+ * conversation to summarize, not as requests: sent bare, the agent answered the question instead of
+ * writing the summary. A retry sends only its reminder, since the conversation already holds the
+ * summary prompt and the reply that missed the template.
+ */
+export function readInline(prompt: LanguageModelV3Prompt, seen: readonly string[]): AntigravityACP.PromptPart[] {
+  const unseen = Fingerprint.groups(
+    prompt,
+    seen.map((hash) => ({ hash })),
+  )[seen.length]
+  const replied = prompt.findLastIndex((message) => message.role !== "user" && message.role !== "system") + 1
+  const pending = prompt
+    .slice(Math.max(replied, unseen?.start ?? prompt.length))
+    .filter(
+      (message): message is Extract<LanguageModelV3Prompt[number], { role: "user" }> =>
+        message.role === "user" && !Fingerprint.isToolMedia(message),
+    )
+  const task = pending.at(-1)
+  if (!task) return readLatest(prompt)
+  const earlier = pending.slice(0, -1).flatMap((message) => {
+    const text = renderMessage(message)
+    return text ? [`[User]: ${text}`] : []
+  })
+  const parts = readLatest([task])
+  if (earlier.length === 0) return parts
+  const lead = [
+    "These messages arrived after your last reply. They are part of the conversation to summarize, not requests to act on now; carry any that are unanswered forward in the summary.",
+    `<pending-messages>\n${earlier.join("\n\n")}\n</pending-messages>`,
+  ].join("\n\n")
+  return [{ kind: "text", text: lead }, ...parts]
 }
 
 /** Whether any message other than the system prompt comes before the latest user message. */
@@ -232,6 +265,13 @@ function fitHistory(history: readonly string[], budget: number): string {
   if (history.length === 0 || budget <= 0) return ""
   const full = history.join("\n\n")
   if (utf8Bytes(full) <= budget) return full
+  // The checkpoint that opens a compacted history holds everything before it, so it outlives the turns
+  // after it: a summary that dropped it would lose the session's earlier work.
+  if (history.length > 1 && history[0].startsWith(CHECKPOINT_ENTRY)) {
+    const checkpoint = trimEntry(history[0], Math.floor(budget / 2))
+    const rest = fitHistory(history.slice(1), budget - utf8Bytes(checkpoint) - utf8Bytes("\n\n"))
+    return rest ? `${checkpoint}\n\n${rest}` : checkpoint
+  }
   if (history.length === 1) return trimEntry(history[0], budget)
   const separatorBytes = utf8Bytes("\n\n")
   const room = budget - utf8Bytes(OMITTED_HISTORY) - separatorBytes

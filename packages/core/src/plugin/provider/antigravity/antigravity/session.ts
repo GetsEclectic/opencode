@@ -49,11 +49,13 @@ export interface Request {
    */
   readonly seed?: () => readonly AntigravityACP.PromptPart[]
   /**
-   * For a compaction: its trailing user messages, the summary prompt last. When the session's
-   * conversation holds the rest, they go to it as one more turn, so the agent summarizes from its
-   * own cached context instead of reading the transcript again in a fresh conversation.
+   * For a compaction: given the fingerprints of what the session's conversation has seen, the turn
+   * that asks it for the summary, the summary prompt last and any messages it has not seen before
+   * that as conversation to summarize. When the conversation holds the rest, this goes to it as one
+   * more turn, so the agent summarizes from its own cached context instead of reading the transcript
+   * again in a fresh conversation.
    */
-  readonly inline?: readonly AntigravityACP.PromptPart[]
+  readonly inline?: (seen: readonly string[]) => readonly AntigravityACP.PromptPart[]
 }
 
 export interface PermissionCheck {
@@ -241,7 +243,7 @@ export const make = (options: Options): Interface => {
           owners.delete(chat.sessionId)
           chat.seen = fingerprint
           chat.spent = true
-          return turn(connection, chat, { ...request, prompt: inline }, onUpdate, signal)
+          return turn(connection, chat, { ...request, prompt: inline(seen) }, onUpdate, signal)
         })
         queues.set(
           sessionID,
