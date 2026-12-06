@@ -124,7 +124,8 @@ describe("QuotaPlugin", () => {
             name: "Claude Agent",
             activation: "auto",
             package: "@opencode/claude-agent",
-            settings: { configDir: ["/tmp/claude-default", "/tmp/claude-work"] },
+            // claude-alias is signed into the same account as claude-default, so it must not show twice.
+            settings: { configDir: ["/tmp/claude-default", "/tmp/claude-work", "/tmp/claude-alias"] },
           },
           models: [],
         })
@@ -216,6 +217,7 @@ describe("QuotaPlugin", () => {
         readClaudeCredential: async (dir) => ({
           accessToken: dir.endsWith("work") ? "tok_work" : "tok_default",
           subscriptionType: "max",
+          accountID: dir.endsWith("work") ? "acct_work" : "acct_default",
         }),
       }
 

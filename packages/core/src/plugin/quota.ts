@@ -25,6 +25,8 @@ const OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 export interface ClaudeOAuthCredential {
   readonly accessToken: string
   readonly subscriptionType?: string
+  /** The Anthropic account the folder is signed into, from Claude Code's own state file. */
+  readonly accountID?: string
 }
 
 export interface IO {
@@ -46,6 +48,25 @@ const ClaudeCredentialFile = Schema.fromJsonString(
   }),
 )
 const decodeClaudeCredentialFile = Schema.decodeUnknownOption(ClaudeCredentialFile)
+
+const ClaudeStateFile = Schema.fromJsonString(
+  Schema.Struct({
+    oauthAccount: Schema.optional(Schema.Struct({ accountUuid: Schema.optional(Schema.String) })),
+  }),
+)
+const decodeClaudeStateFile = Schema.decodeUnknownOption(ClaudeStateFile)
+
+// Claude Code keeps the signed-in account in <dir>/.claude.json, or ~/.claude.json for the default ~/.claude.
+async function readClaudeAccountID(configDir: string) {
+  const files = [path.join(configDir, ".claude.json")]
+  if (path.basename(configDir) === ".claude") files.push(path.join(path.dirname(configDir), ".claude.json"))
+  for (const file of files) {
+    const text = await readFile(file, "utf8").catch(() => undefined)
+    const id = text ? Option.getOrUndefined(decodeClaudeStateFile(text))?.oauthAccount?.accountUuid : undefined
+    if (id) return id
+  }
+  return undefined
+}
 
 const AnthropicBucket = Schema.Struct({
   utilization: Schema.optional(Schema.NullOr(Schema.Finite)),
@@ -154,9 +175,11 @@ export const real: IO = {
     const parsed = Option.getOrUndefined(decodeClaudeCredentialFile(text))
     const oauth = parsed?.claudeAiOauth
     if (!oauth?.accessToken) return undefined
+    const accountID = await readClaudeAccountID(configDir)
     return {
       accessToken: oauth.accessToken,
       ...(oauth.subscriptionType ? { subscriptionType: oauth.subscriptionType } : {}),
+      ...(accountID ? { accountID } : {}),
     }
   },
 }
@@ -343,24 +366,36 @@ const readClaudeAgent = Effect.fn("QuotaPlugin.readClaudeAgent")(function* (
   const dirs =
     configured.length > 0 ? configured : [envDir ? path.resolve(envDir) : path.join(io.homedir(), ".claude")]
 
-  const groups = yield* Effect.all(
+  const read = yield* Effect.all(
     dirs.map((dir) =>
+      Effect.tryPromise(() => io.readClaudeCredential(dir)).pipe(
+        Effect.orElseSucceed(() => undefined),
+        Effect.map((cred) => ({ dir, cred })),
+      ),
+    ),
+    { concurrency: 4 },
+  )
+  // Folders signed into the same account share one set of limits; show that account once.
+  const seen = new Set<string>()
+  const accounts = read.filter(({ cred }) => {
+    if (!cred?.accountID) return true
+    if (seen.has(cred.accountID)) return false
+    seen.add(cred.accountID)
+    return true
+  })
+  const titled = accounts.length > 1
+
+  const groups = yield* Effect.all(
+    accounts.map(({ dir, cred }) =>
       Effect.gen(function* () {
         const label = claudeDirLabel(dir)
-        const cred = yield* Effect.tryPromise(() => io.readClaudeCredential(dir)).pipe(
-          Effect.orElseSucceed(() => undefined),
-        )
+        const title = titled ? `Account · ${label}` : undefined
         if (!cred) {
-          return {
-            id: label,
-            title: dirs.length > 1 ? `Account · ${label}` : undefined,
-            note: "No Claude OAuth credentials found",
-            windows: [],
-          } satisfies Quota.Group
+          return { id: label, title, note: "No Claude OAuth credentials found", windows: [] } satisfies Quota.Group
         }
         return yield* fetchAnthropicOAuthGroup(http, {
           id: label,
-          title: dirs.length > 1 ? `Account · ${label}` : undefined,
+          title,
           plan: cred.subscriptionType,
           token: cred.accessToken,
         })
