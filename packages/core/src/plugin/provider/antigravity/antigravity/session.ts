@@ -48,6 +48,12 @@ export interface Request {
    * Unset when nothing comes before the latest message.
    */
   readonly seed?: () => readonly AntigravityACP.PromptPart[]
+  /**
+   * For a compaction: its trailing user messages, the summary prompt last. When the session's
+   * conversation holds the rest, they go to it as one more turn, so the agent summarizes from its
+   * own cached context instead of reading the transcript again in a fresh conversation.
+   */
+  readonly inline?: readonly AntigravityACP.PromptPart[]
 }
 
 export interface PermissionCheck {
@@ -91,6 +97,8 @@ interface Conversation {
   slug: string | undefined
   /** The fingerprints of the history this conversation holds, unset until its first turn. */
   seen?: readonly string[]
+  /** A compaction ran in it, so the session's next turn starts a new conversation. */
+  spent?: boolean
 }
 
 interface Owner {
@@ -202,6 +210,28 @@ export const make = (options: Options): Interface => {
     run: async (request, onUpdate, signal) => {
       const connection = await ensure()
       const sessionID = request.sessionID
+      if (sessionID !== undefined && request.kind === "compaction" && request.inline && request.history) {
+        const inline = request.inline
+        const history = request.history
+        const held = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
+          const chat = await conversations.get(sessionID)?.catch(() => undefined)
+          if (!chat?.seen) return undefined
+          const seen = chat.seen
+          const fingerprint = history(seen)
+          if (!seen.every((hash, index) => fingerprint[index] === hash)) return undefined
+          // Nobody approves a summary's tools, and the conversation is not continued after it.
+          owners.delete(chat.sessionId)
+          chat.seen = fingerprint
+          chat.spent = true
+          return turn(connection, chat, { ...request, prompt: inline }, onUpdate, signal)
+        })
+        queues.set(
+          sessionID,
+          held.catch(() => {}),
+        )
+        const result = await held
+        if (result) return result
+      }
       if (sessionID === undefined || (request.kind !== undefined && request.kind !== "primary")) {
         // A request outside the conversation gets one of its own, with no one to approve its tools.
         const session = await open(connection)
@@ -221,7 +251,8 @@ export const make = (options: Options): Interface => {
         let prompt = request.prompt
         if (request.history) {
           const history = request.history(chat.seen)
-          const holds = chat.seen !== undefined && chat.seen.every((hash, index) => history[index] === hash)
+          const holds =
+            chat.seen !== undefined && !chat.spent && chat.seen.every((hash, index) => history[index] === hash)
           if (chat.seen !== undefined && !holds) {
             await drop(sessionID)
             chat = await conversation(connection, sessionID)
