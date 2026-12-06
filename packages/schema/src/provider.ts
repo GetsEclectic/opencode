@@ -42,7 +42,14 @@ export type Activation = typeof Activation.Type
  * conversation itself and never sees OpenCode's summary. A user can still compact by hand.
  */
 export const Compaction = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("summary") }),
+  Schema.Struct({
+    type: Schema.Literal("summary"),
+    /**
+     * "session": write the summary on the session's own model, not the compaction agent's, for a provider whose
+     * summary continues the session's cached conversation, so the transcript is read from its prompt cache.
+     */
+    model: Schema.Literal("session").pipe(optional),
+  }),
   Schema.Struct({ type: Schema.Literal("native") }),
   Schema.Struct({ type: Schema.Literal("none") }),
 ])

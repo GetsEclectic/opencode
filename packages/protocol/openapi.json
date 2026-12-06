@@ -26770,6 +26770,10 @@
               "type": {
                 "type": "string",
                 "enum": ["summary"]
+              },
+              "model": {
+                "type": "string",
+                "enum": ["session"]
               }
             },
             "required": ["type"],

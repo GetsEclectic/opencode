@@ -1519,6 +1519,13 @@ it.effect("compaction summarizes as usual when the background summary no longer 
   }),
 )
 
+test("a provider that continues the cached conversation summarizes on the session's own model", () => {
+  expect(SessionCompaction.summarizesOnSessionModel({ type: "summary", model: "session" })).toBe(true)
+  expect(SessionCompaction.summarizesOnSessionModel({ type: "summary" })).toBe(false)
+  expect(SessionCompaction.summarizesOnSessionModel({ type: "native" })).toBe(false)
+  expect(SessionCompaction.summarizesOnSessionModel(undefined)).toBe(false)
+})
+
 // The summary is plain text, so it still serves after a model switch, and after the compaction agent's own model
 // stands in for the session's.
 it.effect("a background summary is swapped in for a different model", () =>

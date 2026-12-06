@@ -87,6 +87,11 @@ describe("Model.Info", () => {
       compaction: { type: "native" },
     })
     expect(Schema.decodeUnknownSync(Provider.Compaction)({ type: "summary" })).toEqual({ type: "summary" })
+    expect(Schema.decodeUnknownSync(Provider.Compaction)({ type: "summary", model: "session" })).toEqual({
+      type: "summary",
+      model: "session",
+    })
+    expect(() => Schema.decodeUnknownSync(Provider.Compaction)({ type: "summary", model: "other" })).toThrow()
     expect(() => Schema.decodeUnknownSync(Provider.Compaction)({ type: "automatic" })).toThrow()
   })
 

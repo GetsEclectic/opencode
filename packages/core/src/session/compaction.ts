@@ -14,6 +14,7 @@ import {
 } from "@opencode/ai/effect"
 import type { StreamOptions } from "@opencode/ai/internal"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
+import type { Provider } from "@opencode/schema/provider"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
@@ -286,7 +287,10 @@ export const layer = Layer.effect(
       buffer: Settings["buffer"],
       native: boolean,
     ) {
-      const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
+      const agent =
+        native || summarizesOnSessionModel(context.model.compaction)
+          ? undefined
+          : yield* agents.get(Agent.ID.make("compaction"))
       const model =
         (agent?.model &&
           (yield* models
@@ -398,10 +402,18 @@ export const layer = Layer.effect(
       const age = (yield* Clock.currentTimeMillis) - DateTime.toEpochMillis(anchor.time.created)
       if (age > cacheLifetime(context.model.cache?.ttl) - CACHE_MARGIN) return
 
+      const messages = context.messages.slice(0, anchorIndex)
+      // Right after a compaction nothing but the checkpoint comes before the latest response.
+      if (splitConversation(messages, settings.keep) === undefined) return
       const model = yield* selectModel(context, settings.buffer, false)
+      yield* Effect.logInfo("background compaction started", {
+        sessionID,
+        keepID: anchor.id,
+        model: `${model.context.model.ref.providerID}/${model.context.model.ref.id}`,
+      })
       const usage: SessionUsage.Recorded[] = []
       const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {
-        messages: context.messages.slice(0, anchorIndex),
+        messages,
         usage: (recorded) => usage.push(recorded),
       }).pipe(
         Effect.tapCause((cause) =>
@@ -457,6 +469,11 @@ export const layer = Layer.effect(
         "compaction.background.failed": Exit.isFailure(exit),
       })
       if (Exit.isFailure(exit)) return undefined
+      yield* Effect.logInfo("background compaction used", {
+        sessionID: context.session.id,
+        keepID: held.keepID,
+        waitMs: (yield* Clock.currentTimeMillis) - waitStarted,
+      })
       // Background calls were billed as they finished; the compaction's message still shows what it cost.
       held.usage.forEach((usage) => addSpent(context.session.id, usage))
       return { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
@@ -1203,6 +1220,10 @@ export const estimatePrompt = (context: SessionContext.Loaded): Estimate => {
  * `RESERVE_MIN` when that is more. A summary request that must be shrunk is aimed at the same size. A window too small
  * to give up `RESERVE_MIN` keeps `RESERVE_SHARE`.
  */
+/** A provider whose summary continues the session's cached conversation summarizes on the session's own model. */
+export const summarizesOnSessionModel = (compaction: Provider.Compaction | undefined) =>
+  compaction?.type === "summary" && compaction.model === "session"
+
 /** The context size at which automatic compaction starts. The summary request itself may still use the whole window. */
 const triggerAt = (limit: SessionContext.Loaded["model"]["limit"], settings: Pick<Settings, "buffer" | "threshold">) =>
   Math.min(calculateCeiling(limit, settings.buffer), settings.threshold ?? Number.POSITIVE_INFINITY)

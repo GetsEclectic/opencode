@@ -59,6 +59,8 @@ export const register = Effect.fn("ClaudeProvider.register")(function* (
         name: "Claude Agent",
         activation: "auto",
         package: Provider.aisdk(PACKAGE),
+        // A summary runs on a copy of the session's Claude conversation, which only the same model has cached.
+        settings: { compaction: { type: "summary", model: "session" } },
       },
       models: current.catalog.models.map((model) => toModel(model, prices)),
     })
