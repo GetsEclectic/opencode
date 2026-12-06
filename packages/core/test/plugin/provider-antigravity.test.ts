@@ -563,7 +563,7 @@ describe("AntigravityCatalog", () => {
 
       const multiParts = AntigravityLanguageModel.readRequest(
         [
-          { role: "user", content: [{ type: "text", text: "EARLIER_TURN_DROPPED" }] },
+          { role: "user", content: [{ type: "text", text: "EARLIER_USER_TURN_KEPT" }] },
           { role: "assistant", content: [{ type: "text", text: huge }] },
           { role: "user", content: [{ type: "text", text: latest }] },
         ],
@@ -578,9 +578,44 @@ describe("AntigravityCatalog", () => {
       const multiLead = multiParts[0]
       if (multiLead.kind !== "text") throw new Error("expected text")
       expect(multiLead.text).toContain("[earlier conversation omitted]")
-      expect(multiLead.text).not.toContain("EARLIER_TURN_DROPPED")
+      expect(multiLead.text).toContain("EARLIER_USER_TURN_KEPT")
       expect(multiLead.text).toContain("START_MARKER_")
       expect(multiLead.text).toContain("_END_MARKER")
+    }),
+  )
+
+  it.effect("keeps the user's requests when one long reply alone exceeds the room left", () =>
+    Effect.sync(() => {
+      // A summary after a restart once saw only "[earlier conversation omitted]" and the restart notice: the last
+      // reply did not fit beside the instructions, and the walk from the newest entry stopped there.
+      const encoder = new TextEncoder()
+      const prompt = [
+        { role: "system" as const, content: `INSTRUCTIONS ${"i".repeat(70_000)}` },
+        { role: "user" as const, content: [{ type: "text" as const, text: "FIRST_REQUEST improve tidy" }] },
+        { role: "assistant" as const, content: [{ type: "text" as const, text: `PLAN_REPLY ${"p".repeat(30_000)}` }] },
+        { role: "user" as const, content: [{ type: "text" as const, text: "SECOND_REQUEST all of the above" }] },
+        {
+          role: "assistant" as const,
+          content: [{ type: "text" as const, text: `LONG_REPLY_HEAD ${"w".repeat(100_000)} LONG_REPLY_TAIL` }],
+        },
+        { role: "user" as const, content: [{ type: "text" as const, text: "RESTART_NOTICE continue" }] },
+        { role: "user" as const, content: [{ type: "text" as const, text: "SUMMARIZE_TASK" }] },
+      ]
+      const parts = AntigravityLanguageModel.readRequest(prompt)
+      const total = parts.reduce(
+        (sum, part) => sum + (part.kind === "text" ? encoder.encode(part.text).byteLength : 0),
+        0,
+      )
+      expect(total).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_REQUEST_BYTES)
+      expect(parts[parts.length - 1]).toEqual({ kind: "text", text: "SUMMARIZE_TASK" })
+      const lead = parts[0]
+      if (lead.kind !== "text") throw new Error("expected text")
+      const order = ["FIRST_REQUEST", "SECOND_REQUEST", "LONG_REPLY_TAIL", "RESTART_NOTICE"].map((tag) =>
+        lead.text.indexOf(tag),
+      )
+      expect(order.every((index) => index >= 0)).toBe(true)
+      expect([...order].sort((a, b) => a - b)).toEqual(order)
+      expect(lead.text).toContain("[earlier conversation omitted]")
     }),
   )
 

@@ -222,28 +222,40 @@ export function readRequest(
   return [lead, ...taskParts]
 }
 
+/**
+ * The history that fits `budget` bytes, oldest first. The user's own messages carry the task, so they are kept
+ * before any reply: when the history is too long, every entry is first capped at a quarter of the budget, the user
+ * entries are kept, and the replies fill what is left from the newest back. The reply that crosses the budget is
+ * trimmed to the room left rather than ending the walk, so one long reply cannot push out everything before it.
+ */
 function fitHistory(history: readonly string[], budget: number): string {
   if (history.length === 0 || budget <= 0) return ""
   const full = history.join("\n\n")
   if (utf8Bytes(full) <= budget) return full
-  const markerBytes = utf8Bytes(OMITTED_HISTORY)
-  const separatorBytes = utf8Bytes("\n\n")
   if (history.length === 1) return trimEntry(history[0], budget)
-  if (budget <= markerBytes + separatorBytes) return sliceTailBytes(history[history.length - 1], budget)
-  const kept: string[] = []
-  let used = markerBytes
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    const entry = history[index]
-    const needed = separatorBytes + utf8Bytes(entry)
-    if (used + needed > budget) break
-    kept.push(entry)
-    used += needed
+  const separatorBytes = utf8Bytes("\n\n")
+  const room = budget - utf8Bytes(OMITTED_HISTORY) - separatorBytes
+  if (room <= 0) return sliceTailBytes(history[history.length - 1], budget)
+  const capped = history.map((entry) => trimEntry(entry, Math.floor(room / 4)))
+  const cost = (entry: string) => utf8Bytes(entry) + separatorBytes
+  const users = capped.flatMap((entry, index) => (entry.startsWith("[User]: ") ? [index] : []))
+  const userBytes = users.reduce((total, index) => total + cost(capped[index]), 0)
+  // Too many user messages to keep them all: the newest entries win, whoever wrote them.
+  const pinned = userBytes <= room / 2 ? users : []
+  const kept = new Map(pinned.map((index) => [index, capped[index]]))
+  let left = room - (pinned === users ? userBytes : 0)
+  for (let index = capped.length - 1; index >= 0 && left > separatorBytes; index -= 1) {
+    if (kept.has(index)) continue
+    const entry = cost(capped[index]) <= left ? capped[index] : trimEntry(capped[index], left - separatorBytes)
+    if (!entry) break
+    kept.set(index, entry)
+    left -= cost(entry)
   }
-  if (kept.length === 0) {
-    const trimmed = trimEntry(history[history.length - 1], budget - markerBytes - separatorBytes)
-    return trimmed ? `${OMITTED_HISTORY}\n\n${trimmed}` : OMITTED_HISTORY
-  }
-  return [OMITTED_HISTORY, ...kept.reverse()].join("\n\n")
+  const ordered = [...kept.entries()].sort((a, b) => a[0] - b[0])
+  const body = ordered.map((item) => item[1])
+  const complete = ordered.length === capped.length && ordered.every((item) => item[1] === history[item[0]])
+  if (complete) return body.join("\n\n")
+  return [OMITTED_HISTORY, ...body].join("\n\n")
 }
 
 function trimEntry(entry: string, maxBytes: number): string {
