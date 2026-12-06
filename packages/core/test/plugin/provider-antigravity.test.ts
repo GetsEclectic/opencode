@@ -422,6 +422,190 @@ describe("AntigravityCatalog", () => {
       expect(AntigravityLanguageModel.makeRenderer().push({ kind: "context", used: 10, size: 100 })).toEqual([])
     }),
   )
+
+  it.effect("truncates oversized history tool payloads while preserving short ones", () =>
+    Effect.sync(() => {
+      const encoder = new TextEncoder()
+      const shortInput = { path: "short.ts" }
+      const shortOutput = "export const ok = true"
+      const longInput = { content: `INPUT_HEAD_${"a".repeat(AntigravityLanguageModel.MAX_TOOL_BYTES * 3)}_INPUT_TAIL` }
+      const longOutput = `OUTPUT_HEAD_${"b".repeat(AntigravityLanguageModel.MAX_TOOL_BYTES * 3)}_OUTPUT_TAIL`
+      const parts = AntigravityLanguageModel.readRequest(
+        [
+          {
+            role: "assistant",
+            content: [
+              { type: "tool-call", toolCallId: "c1", toolName: "read", input: shortInput },
+              { type: "tool-call", toolCallId: "c2", toolName: "write", input: longInput },
+            ],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "c1",
+                toolName: "read",
+                output: { type: "text", value: shortOutput },
+              },
+              {
+                type: "tool-result",
+                toolCallId: "c2",
+                toolName: "write",
+                output: { type: "text", value: longOutput },
+              },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "What happened?" }] },
+        ],
+        { instructions: false },
+      )
+      expect(parts).toHaveLength(2)
+      expect(parts[1]).toEqual({ kind: "text", text: "What happened?" })
+      const lead = parts[0]
+      if (lead.kind !== "text") throw new Error("expected text")
+      expect(lead.text).toContain(`[tool call read]: ${JSON.stringify(shortInput)}`)
+      expect(lead.text).toContain(`[tool result read]: ${shortOutput}`)
+      expect(lead.text).toContain("INPUT_HEAD_")
+      expect(lead.text).not.toContain("_INPUT_TAIL")
+      expect(lead.text).toContain("OUTPUT_HEAD_")
+      expect(lead.text).not.toContain("_OUTPUT_TAIL")
+      expect(lead.text.split("\n...[truncated]").length - 1).toBe(2)
+      expect(encoder.encode(lead.text).byteLength).toBeLessThan(AntigravityLanguageModel.MAX_TOOL_BYTES * 3)
+    }),
+  )
+
+  it.effect("caps >400 KB multi-turn history to newest turns while preserving instructions and latest task", () =>
+    Effect.sync(() => {
+      const encoder = new TextEncoder()
+      const turns = Array.from({ length: 44 }, (_, index) => {
+        const tag = `TURN_${String(index).padStart(2, "0")}`
+        return {
+          role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+          content: [{ type: "text" as const, text: `${tag} ${"x".repeat(10_000)}` }],
+        }
+      })
+      const latest = "LATEST_USER_TASK_MUST_SURVIVE"
+      const prompt = [
+        { role: "system" as const, content: "SYSTEM_INSTRUCTIONS_MUST_SURVIVE" },
+        ...turns,
+        { role: "user" as const, content: [{ type: "text" as const, text: latest }] },
+      ]
+      const parts = AntigravityLanguageModel.readRequest(prompt, { instructions: true })
+      const totalBytes = parts.reduce(
+        (sum, part) => sum + (part.kind === "text" ? encoder.encode(part.text).byteLength : 0),
+        0,
+      )
+      expect(totalBytes).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_REQUEST_BYTES)
+      expect(parts[parts.length - 1]).toEqual({ kind: "text", text: latest })
+      const lead = parts[0]
+      if (lead.kind !== "text") throw new Error("expected text")
+      expect(lead.text).toContain("<instructions>\nSYSTEM_INSTRUCTIONS_MUST_SURVIVE\n</instructions>")
+      expect(lead.text).toContain("[earlier conversation omitted]")
+      expect(lead.text).toContain("TURN_43")
+      expect(lead.text).toContain("TURN_42")
+      expect(lead.text).not.toContain("TURN_00")
+      expect(lead.text).not.toContain("TURN_01")
+      expect(lead.text.indexOf("TURN_42")).toBeLessThan(lead.text.indexOf("TURN_43"))
+    }),
+  )
+
+  it.effect("trims an oversized single newest history message without dropping the latest user message", () =>
+    Effect.sync(() => {
+      const encoder = new TextEncoder()
+      const latest = "Keep this latest prompt intact."
+      const huge = `START_MARKER_${"z".repeat(AntigravityLanguageModel.MAX_REQUEST_BYTES * 2)}_END_MARKER`
+      const singleParts = AntigravityLanguageModel.readRequest(
+        [
+          { role: "assistant", content: [{ type: "text", text: huge }] },
+          { role: "user", content: [{ type: "text", text: latest }] },
+        ],
+        { instructions: false },
+      )
+      const singleBytes = singleParts.reduce(
+        (sum, part) => sum + (part.kind === "text" ? encoder.encode(part.text).byteLength : 0),
+        0,
+      )
+      expect(singleBytes).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_REQUEST_BYTES)
+      expect(singleParts[singleParts.length - 1]).toEqual({ kind: "text", text: latest })
+      const singleLead = singleParts[0]
+      if (singleLead.kind !== "text") throw new Error("expected text")
+      expect(singleLead.text).toContain("START_MARKER_")
+      expect(singleLead.text).toContain("_END_MARKER")
+      expect(singleLead.text).toContain("...[truncated]")
+
+      const multiParts = AntigravityLanguageModel.readRequest(
+        [
+          { role: "user", content: [{ type: "text", text: "EARLIER_TURN_DROPPED" }] },
+          { role: "assistant", content: [{ type: "text", text: huge }] },
+          { role: "user", content: [{ type: "text", text: latest }] },
+        ],
+        { instructions: false },
+      )
+      const multiBytes = multiParts.reduce(
+        (sum, part) => sum + (part.kind === "text" ? encoder.encode(part.text).byteLength : 0),
+        0,
+      )
+      expect(multiBytes).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_REQUEST_BYTES)
+      expect(multiParts[multiParts.length - 1]).toEqual({ kind: "text", text: latest })
+      const multiLead = multiParts[0]
+      if (multiLead.kind !== "text") throw new Error("expected text")
+      expect(multiLead.text).toContain("[earlier conversation omitted]")
+      expect(multiLead.text).not.toContain("EARLIER_TURN_DROPPED")
+      expect(multiLead.text).toContain("START_MARKER_")
+      expect(multiLead.text).toContain("_END_MARKER")
+    }),
+  )
+
+  it.effect("never splits multi-byte UTF-8 characters or surrogate pairs at trim boundaries", () =>
+    Effect.sync(() => {
+      const encoder = new TextEncoder()
+      const decoder = new TextDecoder()
+      const wellFormed = (text: string) => decoder.decode(encoder.encode(text)) === text
+      for (const pad of [0, 1, 2, 3]) {
+        const prefix = "a".repeat(pad)
+        const toolPayload = `${prefix}${"🚀".repeat(600)}${"中".repeat(400)}`
+        const toolParts = AntigravityLanguageModel.readRequest(
+          [
+            {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: "utf8",
+                  toolName: "read",
+                  output: { type: "text", value: toolPayload },
+                },
+              ],
+            },
+            { role: "user", content: [{ type: "text", text: "ok" }] },
+          ],
+          { instructions: false },
+        )
+        const toolLead = toolParts[0]
+        if (toolLead.kind !== "text") throw new Error("expected text")
+        expect(toolLead.text).toContain("\n...[truncated]")
+        expect(wellFormed(toolLead.text)).toBe(true)
+
+        const hugeUtf8 = `${prefix}${"😀".repeat(60_000)}${"漢".repeat(20_000)}${prefix}`
+        const historyParts = AntigravityLanguageModel.readRequest(
+          [
+            { role: "assistant", content: [{ type: "text", text: hugeUtf8 }] },
+            { role: "user", content: [{ type: "text", text: "latest" }] },
+          ],
+          { instructions: false },
+        )
+        const totalBytes = historyParts.reduce(
+          (sum, part) => sum + (part.kind === "text" ? encoder.encode(part.text).byteLength : 0),
+          0,
+        )
+        expect(totalBytes).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_REQUEST_BYTES)
+        const historyLead = historyParts[0]
+        if (historyLead.kind !== "text") throw new Error("expected text")
+        expect(wellFormed(historyLead.text)).toBe(true)
+      }
+    }),
+  )
 })
 
 const permissionRequest = (

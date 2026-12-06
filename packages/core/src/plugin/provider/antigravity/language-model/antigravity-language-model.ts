@@ -18,6 +18,15 @@ export const SESSION_HEADER = "x-opencode-session-id"
 /** Set by the session hook. */
 export const KIND_HEADER = "x-opencode-antigravity-kind"
 export const AGENT_HEADER = "x-opencode-antigravity-agent"
+/** Stay safely under `agy acp`'s 192,000-byte prompt truncation ceiling. */
+export const MAX_REQUEST_BYTES = 160_000
+/** Cap serialized history tool payloads so large outputs do not crowd out recent turns. */
+export const MAX_TOOL_BYTES = 2_000
+
+const encoder = new TextEncoder()
+const TOOL_TRUNCATED = "\n...[truncated]"
+const ENTRY_TRUNCATED = "\n...[truncated]\n"
+const OMITTED_HISTORY = "[earlier conversation omitted]"
 
 export interface Dependencies {
   readonly run: (
@@ -198,13 +207,100 @@ export function readRequest(
       : []
   })
   const task = last === -1 ? [] : readLatest([prompt[last]])
-  const sections = [
-    system.length > 0 ? `<instructions>\n${system.join("\n\n")}\n</instructions>` : "",
-    history.length > 0 ? `<conversation>\n${history.join("\n\n")}\n</conversation>` : "",
-  ].filter(Boolean)
+  const taskParts = task.filter((part) => part.kind !== "text" || part.text !== "[continue]")
+  const taskBytes = taskParts.reduce((total, part) => total + (part.kind === "text" ? utf8Bytes(part.text) : 0), 0)
+  const instructions = system.length > 0 ? `<instructions>\n${system.join("\n\n")}\n</instructions>` : ""
+  const overhead =
+    taskBytes +
+    (instructions ? utf8Bytes(instructions) + utf8Bytes("\n\n") : 0) +
+    utf8Bytes("<conversation>\n") +
+    utf8Bytes("\n</conversation>")
+  const body = fitHistory(history, MAX_REQUEST_BYTES - overhead)
+  const sections = [instructions, body ? `<conversation>\n${body}\n</conversation>` : ""].filter(Boolean)
   if (sections.length === 0) return task.length > 0 ? task : [{ kind: "text", text: "[continue]" }]
   const lead: AntigravityACP.PromptPart = { kind: "text", text: sections.join("\n\n") }
-  return [lead, ...task.filter((part) => part.kind !== "text" || part.text !== "[continue]")]
+  return [lead, ...taskParts]
+}
+
+function fitHistory(history: readonly string[], budget: number): string {
+  if (history.length === 0 || budget <= 0) return ""
+  const full = history.join("\n\n")
+  if (utf8Bytes(full) <= budget) return full
+  const markerBytes = utf8Bytes(OMITTED_HISTORY)
+  const separatorBytes = utf8Bytes("\n\n")
+  if (history.length === 1) return trimEntry(history[0], budget)
+  if (budget <= markerBytes + separatorBytes) return sliceTailBytes(history[history.length - 1], budget)
+  const kept: string[] = []
+  let used = markerBytes
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = history[index]
+    const needed = separatorBytes + utf8Bytes(entry)
+    if (used + needed > budget) break
+    kept.push(entry)
+    used += needed
+  }
+  if (kept.length === 0) {
+    const trimmed = trimEntry(history[history.length - 1], budget - markerBytes - separatorBytes)
+    return trimmed ? `${OMITTED_HISTORY}\n\n${trimmed}` : OMITTED_HISTORY
+  }
+  return [OMITTED_HISTORY, ...kept.reverse()].join("\n\n")
+}
+
+function trimEntry(entry: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  if (utf8Bytes(entry) <= maxBytes) return entry
+  const markerBytes = utf8Bytes(ENTRY_TRUNCATED)
+  if (maxBytes <= markerBytes) return sliceTailBytes(entry, maxBytes)
+  const available = maxBytes - markerBytes
+  const head = sliceHeadBytes(entry, Math.floor(available / 2))
+  const tail = sliceTailBytes(entry, available - utf8Bytes(head))
+  return `${head}${ENTRY_TRUNCATED}${tail}`
+}
+
+function capToolPayload(text: string): string {
+  if (utf8Bytes(text) <= MAX_TOOL_BYTES) return text
+  const headBudget = Math.max(0, MAX_TOOL_BYTES - utf8Bytes(TOOL_TRUNCATED))
+  return `${sliceHeadBytes(text, headBudget)}${TOOL_TRUNCATED}`
+}
+
+function utf8Bytes(text: string): number {
+  return encoder.encode(text).byteLength
+}
+
+function sliceHeadBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  let used = 0
+  let index = 0
+  while (index < text.length) {
+    const codePoint = text.codePointAt(index) ?? 0
+    const width = codePoint > 0xffff ? 2 : 1
+    const bytes = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4
+    if (used + bytes > maxBytes) break
+    used += bytes
+    index += width
+  }
+  return text.slice(0, index)
+}
+
+function sliceTailBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  let used = 0
+  let index = text.length
+  while (index > 0) {
+    const unit = text.charCodeAt(index - 1)
+    const pair =
+      unit >= 0xdc00 &&
+      unit <= 0xdfff &&
+      index >= 2 &&
+      text.charCodeAt(index - 2) >= 0xd800 &&
+      text.charCodeAt(index - 2) <= 0xdbff
+    const width = pair ? 2 : 1
+    const bytes = pair ? 4 : unit <= 0x7f ? 1 : unit <= 0x7ff ? 2 : 3
+    if (used + bytes > maxBytes) break
+    used += bytes
+    index -= width
+  }
+  return text.slice(index)
 }
 
 function renderMessage(message: Exclude<LanguageModelV3Prompt[number], { role: "system" }>) {
@@ -216,9 +312,9 @@ function renderMessage(message: Exclude<LanguageModelV3Prompt[number], { role: "
         case "file":
           return `[file: ${part.filename ?? part.mediaType}]`
         case "tool-call":
-          return `[tool call ${part.toolName}]: ${stringify(part.input)}`
+          return `[tool call ${part.toolName}]: ${capToolPayload(stringify(part.input))}`
         case "tool-result":
-          return `[tool result ${part.toolName}]: ${renderOutput(part.output)}`
+          return `[tool result ${part.toolName}]: ${capToolPayload(renderOutput(part.output))}`
         default:
           return ""
       }
