@@ -55,6 +55,8 @@ export interface Turn {
   readonly usage: Usage | undefined
   /** The tokens in the agent's context after the turn, when the agent reported them. */
   readonly context: number | undefined
+  /** The size of the model's context window, when the agent reported it in a usage update. */
+  readonly contextWindow?: number
 }
 
 export interface AgentInfo {

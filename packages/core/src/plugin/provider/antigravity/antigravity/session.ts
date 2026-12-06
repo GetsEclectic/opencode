@@ -157,12 +157,28 @@ export const make = (options: Options): Interface => {
 
   const open = async (connection: Connection) => {
     const session = await connection.newSession(options.directory)
-    const reported = AntigravityCatalog.group(session.models)
+    const known = new Map(
+      groups.flatMap((group) => (group.contextWindow === undefined ? [] : [[group.id, group.contextWindow] as const])),
+    )
+    const reported = AntigravityCatalog.group(session.models).map((group) => {
+      const contextWindow = known.get(group.id)
+      return contextWindow === undefined ? group : { ...group, contextWindow }
+    })
     if (reported.length > 0 && !same(reported, groups)) {
       groups = reported
       options.onModels?.(reported)
     }
     return session
+  }
+
+  const learnWindow = (modelID: string, slug: string, contextWindow: number | undefined) => {
+    if (contextWindow === undefined || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return
+    const index = groups.findIndex(
+      (group) => group.id === modelID || group.variants.some((variant) => variant.slug === slug),
+    )
+    if (index === -1 || groups[index]?.contextWindow === contextWindow) return
+    groups = groups.map((group, position) => (position === index ? { ...group, contextWindow } : group))
+    options.onModels?.(groups)
   }
 
   const slugOf = (request: Request) =>
@@ -196,7 +212,9 @@ export const make = (options: Options): Interface => {
       await connection.setModel(chat.sessionId, slug)
       chat.slug = slug
     }
-    return connection.prompt(chat.sessionId, request.prompt, onUpdate, signal)
+    const result = await connection.prompt(chat.sessionId, request.prompt, onUpdate, signal)
+    learnWindow(request.model, slug, result.contextWindow)
+    return result
   }
 
   return {

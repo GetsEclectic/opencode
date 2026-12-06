@@ -21,6 +21,8 @@ export interface Group {
   readonly name: string
   readonly family: string
   readonly variants: readonly Variant[]
+  /** The model's context window, learned from the CLI's usage updates. */
+  readonly contextWindow?: number
 }
 
 /**
@@ -61,13 +63,17 @@ export function group(entries: readonly AntigravityACP.Model[]): Group[] {
  * and offers no variants. A model with several effort levels is named after the model they share,
  * and the effort levels become its variants.
  */
-export function toModel(group: Group): Model.Info {
+export function toModel(group: Group, reference?: Model.Info["limit"]): Model.Info {
   const defaults = Model.Info.default(ID, Model.ID.make(group.id))
   const only = group.variants.length === 1 ? group.variants[0] : undefined
+  const context =
+    group.contextWindow ?? (reference && reference.context > 0 ? reference.context : defaults.limit.context)
+  const output = reference && reference.output > 0 ? reference.output : defaults.limit.output
   return {
     ...defaults,
     name: only ? only.name : group.name,
     family: Model.Family.make(group.family),
+    limit: { context, output },
     capabilities: { ...defaults.capabilities, input: ["text", "image"] },
     variants: only
       ? []

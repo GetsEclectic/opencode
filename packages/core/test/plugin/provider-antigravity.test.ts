@@ -5,6 +5,10 @@ import type { AntigravityACP } from "@opencode/core/plugin/provider/antigravity/
 import { AntigravityCatalog } from "@opencode/core/plugin/provider/antigravity/antigravity/catalog"
 import { AntigravitySession } from "@opencode/core/plugin/provider/antigravity/antigravity/session"
 import { AntigravityLanguageModel } from "@opencode/core/plugin/provider/antigravity/language-model/antigravity-language-model"
+import { AntigravityProvider } from "@opencode/core/plugin/provider/antigravity/provider"
+import { Model } from "@opencode/core/model"
+import { Provider } from "@opencode/core/provider"
+import type { Context } from "@opencode/plugin/effect/plugin"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
 
@@ -62,6 +66,29 @@ describe("AntigravityCatalog", () => {
         "claude-opus-4-6",
         "gpt-oss-120b",
       ])
+    }),
+  )
+
+  it.effect("applies catalog limits before a turn runs and prefers a learned context window", () =>
+    Effect.sync(() => {
+      const group: AntigravityCatalog.Group = {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        family: "gemini",
+        variants: [{ id: "high", slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+      }
+      expect(AntigravityCatalog.toModel(group).limit).toEqual({ context: 200_000, output: 32_000 })
+      expect(AntigravityCatalog.toModel(group, { context: 1_048_576, output: 65_536 }).limit).toEqual({
+        context: 1_048_576,
+        output: 65_536,
+      })
+      expect(
+        AntigravityCatalog.toModel({ ...group, contextWindow: 1_000_000 }, { context: 1_048_576, output: 65_536 })
+          .limit,
+      ).toEqual({
+        context: 1_000_000,
+        output: 65_536,
+      })
     }),
   )
 
@@ -996,6 +1023,111 @@ describe("AntigravitySession", () => {
       await session.run(turn("ses_b"), () => {}, signal)
       expect(reported).toEqual([4])
       expect(session.groups().length).toBe(4)
+    }),
+  )
+
+  it.effect("learns a model's context window from a turn and keeps it across CLI restarts", () =>
+    Effect.promise(async () => {
+      const updates: Array<number | undefined> = []
+      const clis: FakeCLI[] = []
+      const session = AntigravitySession.make({
+        directory: "/repo",
+        onModels: (groups) => updates.push(groups.find((group) => group.id === "gemini-3.8-flash")?.contextWindow),
+        connect: async (acp) => {
+          const base = fakeCLI(clis.length + 1, acp.permission)
+          const wrapped: FakeCLI = {
+            ...base,
+            connection: {
+              ...base.connection,
+              prompt: async (sessionId, prompt, onUpdate, abort) => {
+                const res = await base.connection.prompt(sessionId, prompt, onUpdate, abort)
+                return { ...res, contextWindow: 1_048_576 }
+              },
+            },
+          }
+          clis.push(wrapped)
+          return wrapped.connection
+        },
+      })
+      await session.run(turn("ses_a"), () => {}, signal)
+      await session.run(turn("ses_a"), () => {}, signal)
+      clis[0].die()
+      await Promise.resolve()
+      await session.run(turn("ses_b"), () => {}, signal)
+      expect(updates).toEqual([undefined, 1_048_576])
+      expect(session.groups().find((group) => group.id === "gemini-3.8-flash")?.contextWindow).toBe(1_048_576)
+    }),
+  )
+
+  it.effect("borrows catalog context limits on registration and persists learned windows", () =>
+    Effect.gen(function* () {
+      const store = new Map<string, unknown>()
+      const providers = yield* Provider.Service
+      const modelsSvc = yield* Model.Service
+      const ctx = {
+        provider: { transform: providers.transform },
+        storage: {
+          get: (key: string) => Effect.sync(() => store.get(key)),
+          set: (key: string, value: unknown) =>
+            Effect.sync(() => {
+              store.set(key, value)
+            }),
+        },
+      } as unknown as Context
+      const initial: AntigravityCatalog.Group[] = [
+        {
+          id: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          family: "gemini",
+          variants: [{ id: "high", slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+        },
+        {
+          id: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          family: "claude",
+          variants: [{ id: "medium", slug: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" }],
+        },
+        {
+          id: "gemini-pro-orchestrator",
+          name: "Orchestrator",
+          family: "gemini",
+          variants: [{ id: "neon", slug: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }],
+          contextWindow: 1_048_576,
+        },
+      ]
+      yield* AntigravityProvider.remember(ctx, initial)
+      const restored = AntigravityProvider.groups(yield* AntigravityProvider.cached(ctx))
+      expect(restored.find((group) => group.id === "gemini-pro-orchestrator")?.contextWindow).toBe(1_048_576)
+      expect(restored.find((group) => group.id === "gemini-4-neon")?.contextWindow).toBeUndefined()
+
+      yield* providers.transform((editor) => {
+        editor.remove(AntigravityProvider.ID)
+        editor.add({
+          info: Provider.Info.empty(Provider.ID.google),
+          models: [
+            {
+              ...Model.Info.default(Provider.ID.google, Model.ID.make("gemini-4-neon")),
+              limit: { context: 1_048_576, output: 65_536 },
+            },
+          ],
+        })
+        editor.add({
+          info: Provider.Info.empty(Provider.ID.anthropic),
+          models: [
+            {
+              ...Model.Info.default(Provider.ID.anthropic, Model.ID.make("claude-opus-5-5")),
+              limit: { context: 1_000_000, output: 128_000 },
+            },
+          ],
+        })
+      })
+      yield* AntigravityProvider.register(ctx, () => restored)
+      const neon = yield* modelsSvc.get(AntigravityProvider.ID, Model.ID.make("gemini-4-neon"))
+      const opus = yield* modelsSvc.get(AntigravityProvider.ID, Model.ID.make("claude-opus-5-5"))
+      const orch = yield* modelsSvc.get(AntigravityProvider.ID, Model.ID.make("gemini-pro-orchestrator"))
+      expect(neon?.limit).toEqual({ context: 1_048_576, output: 65_536 })
+      expect(opus?.limit).toEqual({ context: 1_000_000, output: 128_000 })
+      expect(orch?.limit.context).toBe(1_048_576)
     }),
   )
 })

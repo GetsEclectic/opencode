@@ -50,6 +50,11 @@ levels as variants, the same shape the Claude Agent provider uses.
 A model the CLI lists without an effort level of its own, such as `claude-sonnet-4-6`, is registered with no variants
 and keeps the CLI's own name.
 
+The CLI's `session/new` model list carries only model IDs and names, not context limits. OpenCode fills limits from the
+matching built-in provider catalog (`google`, `anthropic`, `openai`, `opencode`) when the model ID matches, and updates
+and caches each model's context window from the CLI's `usage_update` window `size` as soon as a turn reports it.
+Unknown models keep OpenCode's default 200k fallback until a turn reports their window.
+
 ## Sessions
 
 One CLI process runs per OpenCode server, started on the first turn. Each OpenCode session gets its own CLI session, so

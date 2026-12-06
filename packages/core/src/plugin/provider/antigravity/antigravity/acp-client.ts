@@ -12,15 +12,7 @@ import { spawn } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { Schema } from "effect"
-import {
-  Failed,
-  type AgentInfo,
-  type Options,
-  type PromptPart,
-  type Session,
-  type Turn,
-  type Update,
-} from "./acp.js"
+import { Failed, type AgentInfo, type Options, type PromptPart, type Session, type Turn, type Update } from "./acp.js"
 
 // The CLI answers `session/new` and `session/resume` with the session and the models it may use.
 const SessionPayload = Schema.Struct({
@@ -130,9 +122,14 @@ export class Client {
     // The turn's usage sums every model request the agent made, so the context size is taken from
     // the agent's own usage updates instead.
     let context: number | undefined
+    let contextWindow: number | undefined
     this.listeners.set(sessionId, (update) => {
-      if (update.kind === "context") context = update.used
-      else onUpdate(update)
+      if (update.kind === "context") {
+        context = update.used
+        if (Number.isSafeInteger(update.size) && update.size > 0) contextWindow = update.size
+        return
+      }
+      onUpdate(update)
     })
     try {
       // The SDK's prompt takes no options, so a cancelled turn is cancelled the
@@ -169,6 +166,7 @@ export class Client {
             }
           : undefined,
         context,
+        ...(contextWindow === undefined ? {} : { contextWindow }),
       }
     } finally {
       this.listeners.delete(sessionId)
