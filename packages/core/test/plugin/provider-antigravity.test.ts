@@ -325,6 +325,43 @@ describe("AntigravityCatalog", () => {
     }),
   )
 
+  it.effect("seeds a compacted history, whose summary sits right before the latest message", () =>
+    Effect.promise(async () => {
+      const request = await primaryRequest([
+        { role: "system", content: "OpenCode tool instructions" },
+        { role: "user", content: [{ type: "text", text: "Summary: the code word is PELICAN-42" }] },
+        { role: "user", content: [{ type: "text", text: "What was the code word?" }] },
+      ])
+      expect(request.prompt).toEqual([{ kind: "text", text: "What was the code word?" }])
+      const seed = (request.seed?.() ?? []).map((part) => (part.kind === "text" ? part.text : "")).join("\n")
+      expect(seed).toContain("PELICAN-42")
+      expect(seed.endsWith("What was the code word?")).toBe(true)
+    }),
+  )
+
+  it.effect("does not seed a first message", () =>
+    Effect.promise(async () => {
+      const request = await primaryRequest([
+        { role: "system", content: "OpenCode tool instructions" },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ])
+      expect(request.seed).toBeUndefined()
+    }),
+  )
+
+  it.effect("keeps a seen message its own group when the next message follows an empty reply", () =>
+    Effect.promise(async () => {
+      const first = { role: "user" as const, content: [{ type: "text" as const, text: "remember PELICAN-42" }] }
+      const reply = { role: "assistant" as const, content: [{ type: "text" as const, text: "OK" }] }
+      const empty = { role: "user" as const, content: [{ type: "text" as const, text: "/compact" }] }
+      const next = { role: "user" as const, content: [{ type: "text" as const, text: "what was it?" }] }
+      const before = (await primaryRequest([first, reply, empty])).history?.() ?? []
+      const after = (await primaryRequest([first, reply, empty, next])).history?.(before) ?? []
+      expect(after.slice(0, before.length)).toEqual([...before])
+      expect(after.length).toBe(before.length + 1)
+    }),
+  )
+
   it.effect("fingerprints a primary turn's history and can render it without OpenCode's instructions", () =>
     Effect.promise(async () => {
       let seen: AntigravitySession.Request | undefined
@@ -349,7 +386,7 @@ describe("AntigravityCatalog", () => {
       const reader = result.stream.getReader()
       while (!(await reader.read()).done) {}
       expect(seen?.prompt).toEqual([{ kind: "text", text: "second" }])
-      expect(seen?.history).toHaveLength(3)
+      expect(seen?.history?.()).toHaveLength(3)
       const seed = seen?.seed?.() ?? []
       const text = seed.map((part) => (part.kind === "text" ? part.text : "")).join("\n")
       expect(text).toContain("[User]: first")
@@ -394,6 +431,27 @@ const permissionRequest = (
     { optionId: "reject", name: "Reject", kind: "reject_once" },
   ],
 ): RequestPermissionRequest => ({ sessionId: "cli-1", toolCall: { toolCallId: "t", ...toolCall }, options })
+
+async function primaryRequest(prompt: Parameters<AntigravityLanguageModel.Model["doStream"]>[0]["prompt"]) {
+  let seen: AntigravitySession.Request | undefined
+  const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+    run: async (request) => {
+      seen = request
+      return { stopReason: "end_turn", usage: undefined, context: undefined }
+    },
+  })
+  const result = await model.doStream({
+    headers: {
+      [AntigravityLanguageModel.SESSION_HEADER]: "ses_a",
+      [AntigravityLanguageModel.KIND_HEADER]: "primary",
+    },
+    prompt,
+  })
+  const reader = result.stream.getReader()
+  while (!(await reader.read()).done) {}
+  if (!seen) throw new Error("no request")
+  return seen
+}
 
 describe("AntigravitySession permissions", () => {
   it.effect("maps the agent's tool kinds onto OpenCode's permission actions", () =>
@@ -573,16 +631,21 @@ describe("AntigravitySession", () => {
         const step = (history: string[]) => ({
           ...turn("ses_a"),
           prompt: [{ kind: "text" as const, text: "latest" }],
-          history,
-          seed: () => [{ kind: "text" as const, text: "whole history" }],
+          history: () => history,
+          ...(history.length > 1 ? { seed: () => [{ kind: "text" as const, text: "whole history" }] } : {}),
         })
         // A new session has no history to send.
         await session.run(step(["u1"]), () => {}, signal)
         // The conversation holds everything before the latest message.
         await session.run(step(["u1", "a1", "u2"]), () => {}, signal)
-        // A compaction rewrote the history: a new conversation gets all of it.
-        await session.run(step(["summary", "u3"]), () => {}, signal)
-        await session.run(step(["summary", "u3", "a3", "u4"]), () => {}, signal)
+        // A compaction rewrote the history: a new conversation gets all of it, though the summary and the latest
+        // message form one group.
+        await session.run(
+          { ...step(["summary+u3"]), seed: () => [{ kind: "text" as const, text: "whole history" }] },
+          () => {},
+          signal,
+        )
+        await session.run(step(["summary+u3", "a3", "u4"]), () => {}, signal)
         expect(clis[0].calls).toEqual([
           "new cli1-s1",
           "prompt cli1-s1",
@@ -598,7 +661,7 @@ describe("AntigravitySession", () => {
         clis[0].die()
         await clis[0].connection.closed
         await Promise.resolve()
-        await session.run(step(["summary", "u3", "a3", "u4", "a4", "u5"]), () => {}, signal)
+        await session.run(step(["summary+u3", "a3", "u4", "a4", "u5"]), () => {}, signal)
         expect(clis[1].sent).toEqual(["whole history"])
       }),
   )

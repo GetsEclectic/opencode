@@ -59,8 +59,13 @@ export class Model implements LanguageModelV3 {
       prompt: readPrompt(options, kind),
       ...(primary
         ? {
-            history: Fingerprint.groups(options.prompt).map((group) => group.hash),
-            seed: () => readRequest(options.prompt, { instructions: false }),
+            history: (seen?: readonly string[]) =>
+              Fingerprint.groups(
+                options.prompt,
+                (seen ?? []).map((hash) => ({ hash })),
+              ).map((group) => group.hash),
+            // A compaction's summary is a user message right before the latest one, so count messages, not groups.
+            ...(hasPrior(options.prompt) ? { seed: () => readRequest(options.prompt, { instructions: false }) } : {}),
           }
         : {}),
     }
@@ -131,6 +136,12 @@ export function readPrompt(
 ): AntigravityACP.PromptPart[] {
   if (kind !== undefined && kind !== "primary") return readRequest(options.prompt)
   return readLatest(options.prompt)
+}
+
+/** Whether any message other than the system prompt comes before the latest user message. */
+function hasPrior(prompt: LanguageModelV3Prompt) {
+  const last = prompt.findLastIndex((message) => message.role === "user")
+  return prompt.slice(0, Math.max(last, 0)).some((message) => message.role !== "system")
 }
 
 function readLatest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {

@@ -38,9 +38,15 @@ export interface Request {
   /** The effort level the variant names, when one was picked. */
   readonly effort?: string
   readonly prompt: readonly AntigravityACP.PromptPart[]
-  /** A primary turn's fingerprint of every message group in its prompt, the latest included. */
-  readonly history?: readonly string[]
-  /** The whole history and the latest message, for a conversation that has not seen the history. */
+  /**
+   * A primary turn's fingerprint of every message group in its prompt, the latest included. Groups
+   * a conversation already saw stay whole even when a user message follows with no reply between.
+   */
+  readonly history?: (seen?: readonly string[]) => readonly string[]
+  /**
+   * The whole history and the latest message, for a conversation that has not seen the history.
+   * Unset when nothing comes before the latest message.
+   */
   readonly seed?: () => readonly AntigravityACP.PromptPart[]
 }
 
@@ -213,15 +219,15 @@ export const make = (options: Options): Interface => {
       const result = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
         let chat = await conversation(connection, sessionID)
         let prompt = request.prompt
-        const history = request.history
-        if (history) {
+        if (request.history) {
+          const history = request.history(chat.seen)
           const holds = chat.seen !== undefined && chat.seen.every((hash, index) => history[index] === hash)
           if (chat.seen !== undefined && !holds) {
             await drop(sessionID)
             chat = await conversation(connection, sessionID)
           }
-          if (!holds && history.length > 1 && request.seed) prompt = request.seed()
-          chat.seen = history
+          if (!holds && request.seed) prompt = request.seed()
+          chat.seen = request.history(chat.seen)
         }
         owners.set(chat.sessionId, { sessionID, agent: request.agent })
         return turn(connection, chat, { ...request, prompt }, onUpdate, signal)
