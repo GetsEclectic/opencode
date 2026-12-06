@@ -2784,6 +2784,7 @@ export type ConfigEntry =
           auto?: boolean
           background?: boolean
           keep?: { tokens?: number }
+          threshold?: number
           buffer?: ConfigCompactionPercent | number
         }
         skills?: Array<string>

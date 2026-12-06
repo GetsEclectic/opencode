@@ -325,6 +325,40 @@ describe("AntigravityCatalog", () => {
     }),
   )
 
+  it.effect("fingerprints a primary turn's history and can render it without OpenCode's instructions", () =>
+    Effect.promise(async () => {
+      let seen: AntigravitySession.Request | undefined
+      const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+        run: async (request) => {
+          seen = request
+          return { stopReason: "end_turn", usage: undefined, context: undefined }
+        },
+      })
+      const result = await model.doStream({
+        headers: {
+          [AntigravityLanguageModel.SESSION_HEADER]: "ses_a",
+          [AntigravityLanguageModel.KIND_HEADER]: "primary",
+        },
+        prompt: [
+          { role: "system", content: "OpenCode tool instructions" },
+          { role: "user", content: [{ type: "text", text: "first" }] },
+          { role: "assistant", content: [{ type: "text", text: "answer" }] },
+          { role: "user", content: [{ type: "text", text: "second" }] },
+        ],
+      })
+      const reader = result.stream.getReader()
+      while (!(await reader.read()).done) {}
+      expect(seen?.prompt).toEqual([{ kind: "text", text: "second" }])
+      expect(seen?.history).toHaveLength(3)
+      const seed = seen?.seed?.() ?? []
+      const text = seed.map((part) => (part.kind === "text" ? part.text : "")).join("\n")
+      expect(text).toContain("[User]: first")
+      expect(text).toContain("[Assistant]: answer")
+      expect(text.endsWith("second")).toBe(true)
+      expect(text).not.toContain("OpenCode tool instructions")
+    }),
+  )
+
   it.effect("sends a lone request with no history as its task alone", () =>
     Effect.sync(() => {
       const parts = AntigravityLanguageModel.readPrompt(
@@ -398,6 +432,8 @@ describe("AntigravitySession permissions", () => {
 interface FakeCLI {
   readonly connection: AntigravitySession.Connection
   readonly calls: string[]
+  /** The text of each prompt, in order. */
+  readonly sent: string[]
   readonly permission: () => AntigravityACP.Options["permission"]
   readonly die: () => void
 }
@@ -410,9 +446,11 @@ const fakeCLI = (
   let opened = 0
   let exit!: () => void
   const calls: string[] = []
+  const sent: string[] = []
   const closed = new Promise<void>((resolve) => (exit = resolve))
   const cli: FakeCLI = {
     calls,
+    sent,
     permission: () => permission,
     die: () => exit(),
     connection: {
@@ -433,8 +471,9 @@ const fakeCLI = (
       closeSession: async (sessionId) => {
         calls.push(`close ${sessionId}`)
       },
-      prompt: async (sessionId) => {
+      prompt: async (sessionId, prompt) => {
         calls.push(`prompt ${sessionId}`)
+        sent.push(prompt.map((part) => (part.kind === "text" ? part.text : `[${part.kind}]`)).join(" "))
         await onPrompt?.(cli, sessionId)
         return { stopReason: "end_turn", usage: undefined, context: undefined }
       },
@@ -524,6 +563,44 @@ describe("AntigravitySession", () => {
       expect(clis.length).toBe(2)
       expect(clis[1].calls).toEqual(["new cli2-s1", "prompt cli2-s1"])
     }),
+  )
+
+  it.effect(
+    "sends the whole history to a conversation that has not seen it, and only the latest message otherwise",
+    () =>
+      Effect.promise(async () => {
+        const { session, clis } = sessions()
+        const step = (history: string[]) => ({
+          ...turn("ses_a"),
+          prompt: [{ kind: "text" as const, text: "latest" }],
+          history,
+          seed: () => [{ kind: "text" as const, text: "whole history" }],
+        })
+        // A new session has no history to send.
+        await session.run(step(["u1"]), () => {}, signal)
+        // The conversation holds everything before the latest message.
+        await session.run(step(["u1", "a1", "u2"]), () => {}, signal)
+        // A compaction rewrote the history: a new conversation gets all of it.
+        await session.run(step(["summary", "u3"]), () => {}, signal)
+        await session.run(step(["summary", "u3", "a3", "u4"]), () => {}, signal)
+        expect(clis[0].calls).toEqual([
+          "new cli1-s1",
+          "prompt cli1-s1",
+          "prompt cli1-s1",
+          "close cli1-s1",
+          "new cli1-s2",
+          "prompt cli1-s2",
+          "prompt cli1-s2",
+        ])
+        expect(clis[0].sent).toEqual(["latest", "latest", "whole history", "latest"])
+
+        // After the CLI restarts, the session's next turn sends the history it lost.
+        clis[0].die()
+        await clis[0].connection.closed
+        await Promise.resolve()
+        await session.run(step(["summary", "u3", "a3", "u4", "a4", "u5"]), () => {}, signal)
+        expect(clis[1].sent).toEqual(["whole history"])
+      }),
   )
 
   it.effect("checks the agent's permission requests against the turn's OpenCode session", () =>

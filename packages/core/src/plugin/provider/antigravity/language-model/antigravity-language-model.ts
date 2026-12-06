@@ -11,6 +11,7 @@ import type {
 import { Provider } from "@opencode/schema/provider"
 import type { AntigravityACP } from "../antigravity/acp.js"
 import type { AntigravitySession } from "../antigravity/session.js"
+import { Fingerprint } from "../../claude-agent/sync/fingerprint.js"
 
 /** OpenCode names the session of every request in this header. */
 export const SESSION_HEADER = "x-opencode-session-id"
@@ -46,14 +47,22 @@ export class Model implements LanguageModelV3 {
     const headers = options.headers ?? {}
     const settings = options.providerOptions?.[Provider.ID.antigravity]
     const kind = headers[KIND_HEADER]
+    const sessionID = headers[SESSION_HEADER]
+    const primary = sessionID !== undefined && (kind === undefined || kind === "primary")
     const request: AntigravitySession.Request = {
-      sessionID: headers[SESSION_HEADER],
+      sessionID,
       agent: headers[AGENT_HEADER],
       kind,
       model: this.modelId,
       slug: typeof settings?.slug === "string" ? settings.slug : undefined,
       effort: typeof settings?.effort === "string" ? settings.effort : undefined,
       prompt: readPrompt(options, kind),
+      ...(primary
+        ? {
+            history: Fingerprint.groups(options.prompt).map((group) => group.hash),
+            seed: () => readRequest(options.prompt, { instructions: false }),
+          }
+        : {}),
     }
     const renderer = makeRenderer({ finalOnly: kind !== undefined && kind !== "primary" })
     let cancelled = false
@@ -112,6 +121,9 @@ export class Model implements LanguageModelV3 {
  * Any other request, such as a compaction summary or a title, runs in a fresh CLI conversation that
  * has seen nothing, so it is sent the whole request as one transcript: its instructions, every
  * message, then the task. Sending only the task would leave a summary nothing to summarize.
+ *
+ * A primary turn in a conversation that has not seen the history, after a restart or a compaction,
+ * is sent the same transcript without OpenCode's instructions instead (see `AntigravitySession`).
  */
 export function readPrompt(
   options: Pick<LanguageModelV3CallOptions, "prompt">,
@@ -139,9 +151,14 @@ function readLatest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] 
  * The whole request as text, with the images of its last user message attached. The last user
  * message is the task and goes last, after the transcript it is about.
  */
-function readRequest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {
+export function readRequest(
+  prompt: LanguageModelV3Prompt,
+  options: { readonly instructions: boolean } = { instructions: true },
+): AntigravityACP.PromptPart[] {
   const last = prompt.findLastIndex((message) => message.role === "user")
-  const system = prompt.flatMap((message) => (message.role === "system" && message.content ? [message.content] : []))
+  const system = options.instructions
+    ? prompt.flatMap((message) => (message.role === "system" && message.content ? [message.content] : []))
+    : []
   const history = prompt.slice(0, last === -1 ? prompt.length : last).flatMap((message) => {
     if (message.role === "system") return []
     const text = renderMessage(message)

@@ -8,6 +8,10 @@ import { AntigravityCatalog } from "./catalog.js"
  * One CLI runs for the plugin, started on first use, and each OpenCode session gets its own CLI
  * conversation so sessions never continue each other's. A request outside a session, such as a
  * title, runs in a throwaway conversation. When the CLI dies, the next turn starts a new one.
+ *
+ * A conversation is sent only the latest message, so it must hold everything before it. When it
+ * does not, because the CLI restarted or OpenCode rewrote the history (a compaction, an undo),
+ * the session moves to a new conversation that is sent the whole history once.
  */
 export interface Interface {
   readonly groups: () => readonly AntigravityCatalog.Group[]
@@ -34,6 +38,10 @@ export interface Request {
   /** The effort level the variant names, when one was picked. */
   readonly effort?: string
   readonly prompt: readonly AntigravityACP.PromptPart[]
+  /** A primary turn's fingerprint of every message group in its prompt, the latest included. */
+  readonly history?: readonly string[]
+  /** The whole history and the latest message, for a conversation that has not seen the history. */
+  readonly seed?: () => readonly AntigravityACP.PromptPart[]
 }
 
 export interface PermissionCheck {
@@ -75,8 +83,8 @@ export interface Options {
 interface Conversation {
   readonly sessionId: string
   slug: string | undefined
-  /** The turns of one OpenCode session run one after another. */
-  queue: Promise<unknown>
+  /** The fingerprints of the history this conversation holds, unset until its first turn. */
+  seen?: readonly string[]
 }
 
 interface Owner {
@@ -92,6 +100,19 @@ export const make = (options: Options): Interface => {
   const conversations = new Map<string, Promise<Conversation>>()
   // Who a CLI conversation runs for, so its permission requests are checked against the right rules.
   const owners = new Map<string, Owner>()
+  // Each OpenCode session's latest turn, so the next one waits for it.
+  const queues = new Map<string, Promise<unknown>>()
+
+  const drop = async (sessionID: string) => {
+    const existing = conversations.get(sessionID)
+    if (!existing) return
+    conversations.delete(sessionID)
+    const chat = await existing.catch(() => undefined)
+    if (!chat) return
+    owners.delete(chat.sessionId)
+    const connection = await client?.catch(() => undefined)
+    await connection?.closeSession(chat.sessionId).catch(() => {})
+  }
 
   const forget = (stale: Promise<Connection>) => {
     if (client !== stale) return
@@ -140,7 +161,6 @@ export const make = (options: Options): Interface => {
       (session): Conversation => ({
         sessionId: session.sessionId,
         slug: session.currentModel,
-        queue: Promise.resolve(),
       }),
     )
     conversations.set(sessionID, opened)
@@ -182,7 +202,6 @@ export const make = (options: Options): Interface => {
         const chat: Conversation = {
           sessionId: session.sessionId,
           slug: session.currentModel,
-          queue: Promise.resolve(),
         }
         try {
           return await turn(connection, chat, request, onUpdate, signal)
@@ -190,23 +209,32 @@ export const make = (options: Options): Interface => {
           await connection.closeSession(session.sessionId).catch(() => {})
         }
       }
-      const chat = await conversation(connection, sessionID)
-      const result = chat.queue.then(() => {
+      // The turns of one OpenCode session run one after another, across the conversations it moves through.
+      const result = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
+        let chat = await conversation(connection, sessionID)
+        let prompt = request.prompt
+        const history = request.history
+        if (history) {
+          const holds = chat.seen !== undefined && chat.seen.every((hash, index) => history[index] === hash)
+          if (chat.seen !== undefined && !holds) {
+            await drop(sessionID)
+            chat = await conversation(connection, sessionID)
+          }
+          if (!holds && history.length > 1 && request.seed) prompt = request.seed()
+          chat.seen = history
+        }
         owners.set(chat.sessionId, { sessionID, agent: request.agent })
-        return turn(connection, chat, request, onUpdate, signal)
+        return turn(connection, chat, { ...request, prompt }, onUpdate, signal)
       })
-      chat.queue = result.catch(() => {})
+      queues.set(
+        sessionID,
+        result.catch(() => {}),
+      )
       return result
     },
     remove: async (sessionID) => {
-      const existing = conversations.get(sessionID)
-      if (!existing) return
-      conversations.delete(sessionID)
-      const chat = await existing.catch(() => undefined)
-      if (!chat) return
-      owners.delete(chat.sessionId)
-      const connection = await client?.catch(() => undefined)
-      await connection?.closeSession(chat.sessionId).catch(() => {})
+      queues.delete(sessionID)
+      await drop(sessionID)
     },
     close: async () => {
       const current = client
