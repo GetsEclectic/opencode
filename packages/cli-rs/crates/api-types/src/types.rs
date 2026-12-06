@@ -147,12 +147,18 @@ pub struct ProviderCompactionNative {
     pub r#type: tag::Native,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProviderCompactionNone {
+    pub r#type: tag::None,
+}
+
 /// `Provider.Compaction`, tagged by `type`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ProviderCompaction {
     Summary(ProviderCompactionSummary),
     Native(ProviderCompactionNative),
+    None(ProviderCompactionNone),
     /// A member this client does not know, kept as it arrived.
     Unknown(serde_json::Value),
 }
@@ -168,6 +174,7 @@ impl ProviderCompaction {
         match raw.field("type").as_str() {
             Some("summary") => raw.variant().map(Self::Summary),
             Some("native") => raw.variant().map(Self::Native),
+            Some("none") => raw.variant().map(Self::None),
             _ => raw.unknown().map(Self::Unknown),
         }
     }
@@ -179,6 +186,7 @@ impl ProviderCompaction {
         match self {
             Self::Summary(value) => value.r#type.as_str(),
             Self::Native(value) => value.r#type.as_str(),
+            Self::None(value) => value.r#type.as_str(),
             Self::Unknown(value) => value.get("type").and_then(serde_json::Value::as_str).unwrap_or_default(),
         }
     }
@@ -11670,6 +11678,66 @@ pub struct ExperimentalArtifactsViewInput {
     pub artifact_id: ArtifactID,
     pub location: Option<LocationQueryInput>,
     pub path: String,
+}
+
+/// Input of `Client::experimental_artifacts_data_list`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalArtifactsDataListInput {
+    pub artifact_id: ArtifactID,
+    pub collection: String,
+    pub location: Option<LocationQueryInput>,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalArtifactsDataListOutputItemTime {
+    #[serde(serialize_with = "crate::ser::number")]
+    pub updated: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalArtifactsDataListOutputItem {
+    pub doc: String,
+    pub value: serde_json::Value,
+    pub time: ExperimentalArtifactsDataListOutputItemTime,
+}
+
+/// Output of `Client::experimental_artifacts_data_list`.
+pub type ExperimentalArtifactsDataListOutput = Vec<ExperimentalArtifactsDataListOutputItem>;
+
+/// Input of `Client::experimental_artifacts_data_get`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalArtifactsDataGetInput {
+    pub artifact_id: ArtifactID,
+    pub collection: String,
+    pub doc: String,
+    pub location: Option<LocationQueryInput>,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalArtifactsDataGetOutput {
+    pub doc: String,
+    pub value: serde_json::Value,
+    pub time: ExperimentalArtifactsDataListOutputItemTime,
+}
+
+/// Input of `Client::experimental_artifacts_data_put`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalArtifactsDataPutInput {
+    pub artifact_id: ArtifactID,
+    pub collection: String,
+    pub doc: String,
+    pub location: Option<LocationQueryInput>,
+    pub token: Option<String>,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalArtifactsDataPutOutput {
+    pub doc: String,
+    pub value: serde_json::Value,
+    pub time: ExperimentalArtifactsDataListOutputItemTime,
 }
 
 literal_enum! {

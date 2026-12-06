@@ -308,6 +308,8 @@ export const layer = Layer.effect(
 
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
+      // The provider keeps the conversation itself, so a summary would cost a full pass and change nothing it sees.
+      if (trigger.reason !== "manual" && context.model.compaction?.type === "none") return { status: "skipped" }
       if (
         trigger.reason === "auto" &&
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
@@ -359,7 +361,7 @@ export const layer = Layer.effect(
       const settings = state.get()
       if (!settings.background || !settings.auto) return
       const context = yield* load
-      if (context.model.compaction?.type === "native") return
+      if (context.model.compaction?.type === "native" || context.model.compaction?.type === "none") return
       // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
       // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
       const ceiling = calculateCeiling(context.model.limit, settings.buffer)

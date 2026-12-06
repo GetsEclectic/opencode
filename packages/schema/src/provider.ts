@@ -36,9 +36,15 @@ export type Package = typeof Package.Type
 export const Activation = Schema.Literals(["auto", "enabled", "disabled"])
 export type Activation = typeof Activation.Type
 
+/**
+ * How a session's context is kept under the window: `summary` has OpenCode summarize it, `native` uses the
+ * provider's own compaction endpoint, and `none` never compacts automatically, for a provider that keeps the
+ * conversation itself and never sees OpenCode's summary. A user can still compact by hand.
+ */
 export const Compaction = Schema.Union([
   Schema.Struct({ type: Schema.Literal("summary") }),
   Schema.Struct({ type: Schema.Literal("native") }),
+  Schema.Struct({ type: Schema.Literal("none") }),
 ])
   .pipe(Schema.toTaggedUnion("type"))
   .annotate({ identifier: "Provider.Compaction" })

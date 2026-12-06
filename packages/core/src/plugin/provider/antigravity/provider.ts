@@ -40,6 +40,8 @@ export const register = Effect.fn("AntigravityProvider.register")(function* (
         name: "Google Antigravity",
         activation: "auto",
         package: Provider.aisdk(PACKAGE),
+        // The CLI keeps each conversation and is sent only the latest message, so it never sees OpenCode's summary.
+        settings: { compaction: { type: "none" } },
       },
       models: groups().map((group) => AntigravityCatalog.toModel(group)),
     })

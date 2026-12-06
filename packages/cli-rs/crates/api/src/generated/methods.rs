@@ -194,6 +194,9 @@ impl Client {
     endpoint!(" `PATCH /api/experimental/artifacts/:artifactID` (`artifacts.update`)", experimental_artifacts_update, experimental_artifacts_update_call, json, ExperimentalArtifactsUpdateOutput, input: ExperimentalArtifactsUpdateInput);
     endpoint!(" `DELETE /api/experimental/artifacts/:artifactID` (`artifacts.delete`)", experimental_artifacts_delete, experimental_artifacts_delete_call, empty, (), input: ExperimentalArtifactsDeleteInput);
     endpoint!(" `GET /api/experimental/artifacts/:artifactID/view/*` (`artifacts.view`)", experimental_artifacts_view, experimental_artifacts_view_call, binary, bytes::Bytes, input: ExperimentalArtifactsViewInput);
+    endpoint!(" `GET /api/experimental/artifacts/:artifactID/data/:collection` (`artifacts.data.list`)", experimental_artifacts_data_list, experimental_artifacts_data_list_call, json, ExperimentalArtifactsDataListOutput, input: ExperimentalArtifactsDataListInput);
+    endpoint!(" `GET /api/experimental/artifacts/:artifactID/data/:collection/:doc` (`artifacts.data.get`)", experimental_artifacts_data_get, experimental_artifacts_data_get_call, json, ExperimentalArtifactsDataGetOutput, input: ExperimentalArtifactsDataGetInput);
+    endpoint!(" `POST /api/experimental/artifacts/:artifactID/data/:collection/:doc` (`artifacts.data.put`)", experimental_artifacts_data_put, experimental_artifacts_data_put_call, json, ExperimentalArtifactsDataPutOutput, input: ExperimentalArtifactsDataPutInput);
     endpoint!(" `GET /api/experimental/job` (`job.list`)", experimental_job_list, experimental_job_list_call, data, ExperimentalJobListOutput, input: ExperimentalJobListInput);
     endpoint!(" `POST /api/experimental/job/:id/cancel` (`job.cancel`)", experimental_job_cancel, experimental_job_cancel_call, empty, (), input: ExperimentalJobCancelInput);
     endpoint!(

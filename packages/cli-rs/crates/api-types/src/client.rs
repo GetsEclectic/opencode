@@ -1815,6 +1815,66 @@ pub fn experimental_artifacts_view(input: &ExperimentalArtifactsViewInput) -> Ca
     call
 }
 
+/// `GET /api/experimental/artifacts/:artifactID/data/:collection` (`artifacts.data.list`)
+pub fn experimental_artifacts_data_list(
+    input: &ExperimentalArtifactsDataListInput,
+) -> Call<ExperimentalArtifactsDataListOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Json, 200, &[400, 401, 403, 404, 503]);
+    call.path = format!(
+        "/api/experimental/artifacts/{}/data/{}",
+        call.param(&input.artifact_id),
+        call.param(&input.collection)
+    );
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    if let Some(value) = &input.token {
+        call.query("token", value);
+    }
+    call
+}
+
+/// `GET /api/experimental/artifacts/:artifactID/data/:collection/:doc` (`artifacts.data.get`)
+pub fn experimental_artifacts_data_get(
+    input: &ExperimentalArtifactsDataGetInput,
+) -> Call<ExperimentalArtifactsDataGetOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Json, 200, &[400, 401, 403, 404, 503]);
+    call.path = format!(
+        "/api/experimental/artifacts/{}/data/{}/{}",
+        call.param(&input.artifact_id),
+        call.param(&input.collection),
+        call.param(&input.doc)
+    );
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    if let Some(value) = &input.token {
+        call.query("token", value);
+    }
+    call
+}
+
+/// `POST /api/experimental/artifacts/:artifactID/data/:collection/:doc` (`artifacts.data.put`)
+pub fn experimental_artifacts_data_put(
+    input: &ExperimentalArtifactsDataPutInput,
+) -> Call<ExperimentalArtifactsDataPutOutput> {
+    let mut call = Call::new("POST", String::new(), Reply::Json, 200, &[400, 401, 403, 404, 503]);
+    call.path = format!(
+        "/api/experimental/artifacts/{}/data/{}/{}",
+        call.param(&input.artifact_id),
+        call.param(&input.collection),
+        call.param(&input.doc)
+    );
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    if let Some(value) = &input.token {
+        call.query("token", value);
+    }
+    call.json(&input.payload);
+    call
+}
+
 /// `GET /api/experimental/job` (`job.list`)
 pub fn experimental_job_list(input: &ExperimentalJobListInput) -> Call<ExperimentalJobListOutput> {
     let mut call = Call::new("GET", "/api/experimental/job".to_owned(), Reply::Data, 200, &[400, 401, 404]);
@@ -3292,6 +3352,36 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 artifact_id: field(input, "artifactID")?,
                 location: field(input, "location")?,
                 path: field(input, "path")?,
+            })
+            .cast())
+        })()),
+        "experimental.artifacts.data.list" => Some((|| {
+            Ok(experimental_artifacts_data_list(&ExperimentalArtifactsDataListInput {
+                artifact_id: field(input, "artifactID")?,
+                collection: field(input, "collection")?,
+                location: field(input, "location")?,
+                token: field(input, "token")?,
+            })
+            .cast())
+        })()),
+        "experimental.artifacts.data.get" => Some((|| {
+            Ok(experimental_artifacts_data_get(&ExperimentalArtifactsDataGetInput {
+                artifact_id: field(input, "artifactID")?,
+                collection: field(input, "collection")?,
+                doc: field(input, "doc")?,
+                location: field(input, "location")?,
+                token: field(input, "token")?,
+            })
+            .cast())
+        })()),
+        "experimental.artifacts.data.put" => Some((|| {
+            Ok(experimental_artifacts_data_put(&ExperimentalArtifactsDataPutInput {
+                artifact_id: field(input, "artifactID")?,
+                collection: field(input, "collection")?,
+                doc: field(input, "doc")?,
+                location: field(input, "location")?,
+                token: field(input, "token")?,
+                payload: field(input, "payload")?,
             })
             .cast())
         })()),
