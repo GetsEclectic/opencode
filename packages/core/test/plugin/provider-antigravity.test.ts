@@ -6,18 +6,13 @@ import { AntigravityACP } from "@opencode/core/plugin/provider/antigravity/antig
 import { AntigravityCatalog } from "@opencode/core/plugin/provider/antigravity/antigravity/catalog"
 import { AntigravityMcpBridge } from "@opencode/core/plugin/provider/antigravity/antigravity/mcp-bridge"
 import { AntigravitySession } from "@opencode/core/plugin/provider/antigravity/antigravity/session"
-import { makeSubagentBridge } from "@opencode/core/plugin/provider/antigravity/index"
+import { makeToolBridge } from "@opencode/core/plugin/provider/antigravity/index"
 import { AntigravityLanguageModel } from "@opencode/core/plugin/provider/antigravity/language-model/antigravity-language-model"
 import { AntigravityProvider } from "@opencode/core/plugin/provider/antigravity/provider"
-import { Agent } from "@opencode/core/agent"
-import { Config } from "@opencode/core/config"
-import { Job } from "@opencode/core/job"
-import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
-import { Permission } from "@opencode/core/permission"
 import { Provider } from "@opencode/core/provider"
+import { HostedTools } from "@opencode/core/session/runner/hosted-tools"
 import { Session } from "@opencode/core/session"
-import { SubagentJob } from "@opencode/core/session/subagent-job"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { Fingerprint } from "@opencode/core/plugin/provider/claude-agent/sync/fingerprint"
 import { testEffect } from "../lib/effect"
@@ -1260,9 +1255,19 @@ describe("AntigravitySession", () => {
     }),
   )
 
-  it.effect("normalizes mcp_opencode_subagent tool calls into native OpenCode subagent parts", () =>
+  it.effect("normalizes all mcp_opencode_* tool calls (including dotted names) into native OpenCode parts", () =>
     Effect.sync(() => {
-      const renderer = AntigravityLanguageModel.makeRenderer()
+      const offered: AntigravityACP.OpenCodeTool[] = [
+        { name: "subagent", description: "Spawn subagent", inputSchema: { type: "object", properties: {} } },
+        { name: "execute", description: "Run Code Mode", inputSchema: { type: "object", properties: {} } },
+        {
+          name: "github.create_issue",
+          description: "Create GitHub issue",
+          inputSchema: { type: "object", properties: { toolSummary: { type: "string" } } },
+        },
+      ]
+      const renderer = AntigravityLanguageModel.makeRenderer({ tools: offered })
+      const dottedMcp = `${AntigravityACP.MCP_TOOL_PREFIX}${AntigravityACP.shortToolName("github.create_issue")}`
       const parts = [
         ...renderer.push({
           kind: "tool-call",
@@ -1288,6 +1293,26 @@ describe("AntigravitySession", () => {
             title: `Run ${AntigravityACP.ACP_SUBAGENT_TOOL}`,
           },
         }),
+        ...renderer.push({
+          kind: "tool-call",
+          call: {
+            toolCallId: "call-exec-1",
+            toolName: `${AntigravityACP.MCP_TOOL_PREFIX}execute`,
+            args: { code: "return 42", toolSummary: "Run snippet" },
+            status: "completed",
+            title: `Run ${AntigravityACP.MCP_TOOL_PREFIX}execute`,
+          },
+        }),
+        ...renderer.push({
+          kind: "tool-call",
+          call: {
+            toolCallId: "call-gh-1",
+            toolName: dottedMcp,
+            args: { title: "Bug", toolSummary: "kept because declared in schema" },
+            status: "completed",
+            title: `Run ${dottedMcp}`,
+          },
+        }),
       ]
       expect(parts).toEqual([
         { type: "tool-input-start", id: "call-sub-1", toolName: "subagent", providerExecuted: true },
@@ -1309,22 +1334,80 @@ describe("AntigravitySession", () => {
           result: { status: "completed", title: "Fix parser bug" },
           isError: false,
         },
+        { type: "tool-input-start", id: "call-exec-1", toolName: "execute", providerExecuted: true },
+        {
+          type: "tool-call",
+          toolCallId: "call-exec-1",
+          toolName: "execute",
+          input: JSON.stringify({ code: "return 42" }),
+          providerExecuted: true,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call-exec-1",
+          toolName: "execute",
+          result: { status: "completed", title: "execute" },
+          isError: false,
+        },
+        { type: "tool-input-start", id: "call-gh-1", toolName: "github.create_issue", providerExecuted: true },
+        {
+          type: "tool-call",
+          toolCallId: "call-gh-1",
+          toolName: "github.create_issue",
+          input: JSON.stringify({ title: "Bug", toolSummary: "kept because declared in schema" }),
+          providerExecuted: true,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call-gh-1",
+          toolName: "github.create_issue",
+          result: { status: "completed", title: "github.create_issue" },
+          isError: false,
+        },
       ])
     }),
   )
 
-  it.effect("serves OpenCode subagent over loopback MCP, strips extra args, and revokes tokens", () =>
+  it.effect("serves all OpenCode tools over loopback MCP, maps dotted names, supports images, and revokes tokens", () =>
     Effect.promise(async () => {
-      const received: Array<{ sessionID: string; agent: string | undefined; input: AntigravityACP.SubagentInput }> = []
+      const received: Array<{ sessionID: string; name: string; input: Record<string, unknown> }> = []
       const bridge = await AntigravityMcpBridge.start({
-        describe: async () => undefined,
-        call: async (sessionID, agent, input) => {
-          received.push({ sessionID, agent, input })
-          return { text: `spawned:${input.agent}:${input.description}` }
+        call: async (sessionID, name, input) => {
+          received.push({ sessionID, name, input })
+          if (name === "execute") {
+            return {
+              content: [
+                { type: "text", text: "ran code mode" },
+                { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+              ],
+            }
+          }
+          return { content: [{ type: "text", text: `called:${name}` }] }
         },
       })
       try {
-        const reg = bridge.register({ sessionID: "ses_parent", agent: "build", description: "Spawn OpenCode subagent" })
+        const tools: AntigravityACP.OpenCodeTool[] = [
+          {
+            name: "execute",
+            description: "Run Code Mode JavaScript",
+            inputSchema: { type: "object", properties: { code: { type: "string" } }, required: ["code"] },
+          },
+          {
+            name: "subagent",
+            description: "Spawn OpenCode subagent",
+            inputSchema: { type: "object", properties: { agent: { type: "string" } } },
+          },
+          {
+            name: "mcp.custom/tool",
+            description: "External MCP tool",
+            inputSchema: {
+              $schema: "https://json-schema.org/draft/2020-12/schema",
+              type: "object",
+              properties: { q: { type: "string" }, tags: { type: "array" } },
+            },
+          },
+        ]
+        const reg = bridge.register({ sessionID: "ses_parent", tools })
         const rpc = async (url: string, body: unknown) =>
           fetch(url, {
             method: "POST",
@@ -1342,39 +1425,52 @@ describe("AntigravitySession", () => {
         expect(notifRes.status).toBe(202)
 
         const listRes = await rpc(reg.url, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
-        const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string; description: string }> } }
-        expect(listJson.result.tools.map((tool) => tool.name)).toEqual(["subagent"])
-        expect(listJson.result.tools[0]?.description).toBe("Spawn OpenCode subagent")
+        const listJson = (await listRes.json()) as {
+          result: { tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> }
+        }
+        const customShort = AntigravityACP.shortToolName("mcp.custom/tool")
+        expect(listJson.result.tools.map((tool) => tool.name)).toEqual(["execute", "subagent", customShort])
+        const customSchema = listJson.result.tools[2]?.inputSchema as {
+          $schema?: unknown
+          properties?: { tags?: { items?: unknown } }
+        }
+        expect(customSchema.$schema).toBeUndefined()
+        expect(customSchema.properties?.tags?.items).toEqual({ type: "object", properties: {} })
 
-        const callRes = await rpc(reg.url, {
+        const execRes = await rpc(reg.url, {
           jsonrpc: "2.0",
           id: 3,
           method: "tools/call",
           params: {
-            name: "subagent",
-            arguments: {
-              agent: "general",
-              description: "Run build fix",
-              prompt: "Fix it",
-              model: "",
-              sessionID: "",
-              toolSummary: "Delegate to general",
-            },
+            name: "execute",
+            arguments: { code: "return 1 + 1", toolSummary: "Compute sum" },
           },
         })
-        const callJson = (await callRes.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } }
-        expect(callJson.result.isError).toBeUndefined()
-        expect(callJson.result.content[0]?.text).toBe("spawned:general:Run build fix")
+        const execJson = (await execRes.json()) as {
+          result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean }
+        }
+        expect(execJson.result.isError).toBeUndefined()
+        expect(execJson.result.content).toEqual([
+          { type: "text", text: "ran code mode" },
+          { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+        ])
+
+        const customRes = await rpc(reg.url, {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: customShort, arguments: { q: "hi" } },
+        })
+        const customJson = (await customRes.json()) as { result: { content: Array<{ text: string }> } }
+        expect(customJson.result.content[0]?.text).toBe("called:mcp.custom/tool")
+
         expect(received).toEqual([
-          {
-            sessionID: "ses_parent",
-            agent: "build",
-            input: { agent: "general", description: "Run build fix", prompt: "Fix it" },
-          },
+          { sessionID: "ses_parent", name: "execute", input: { code: "return 1 + 1" } },
+          { sessionID: "ses_parent", name: "mcp.custom/tool", input: { q: "hi" } },
         ])
 
         bridge.revoke(reg.token)
-        const revokedRes = await rpc(reg.url, { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} })
+        const revokedRes = await rpc(reg.url, { jsonrpc: "2.0", id: 5, method: "tools/list", params: {} })
         expect(revokedRes.status).toBe(404)
       } finally {
         await bridge.close()
@@ -1382,7 +1478,7 @@ describe("AntigravitySession", () => {
     }),
   )
 
-  it.effect("attaches subagent options only on primary conversations and allows subagent ACP permission", () =>
+  it.effect("attaches OpenCode tools on primary turns, reopens if toolset changes, and allows mcp_opencode_* ACP permission", () =>
     Effect.promise(async () => {
       const opened: Array<AntigravityACP.NewSessionOptions | undefined> = []
       const openedIDs: string[] = []
@@ -1394,12 +1490,8 @@ describe("AntigravitySession", () => {
           asserted.push(check)
           return true
         },
-        subagent: {
-          describe: async (sessionID, agent) => ({
-            description: `desc:${sessionID}:${agent}`,
-            systemPromptAppend: `append:${sessionID}`,
-          }),
-          call: async () => ({ text: "ok" }),
+        tools: {
+          call: async () => ({ content: [{ type: "text", text: "ok" }] }),
         },
         connect: async (acp) => {
           askPermission = async (req) => acp.permission!(req)
@@ -1415,17 +1507,55 @@ describe("AntigravitySession", () => {
           }
         },
       })
-      await session.run({ ...turn("ses_primary"), agent: "build", kind: "primary" }, () => {}, signal)
+      const toolA: AntigravityACP.OpenCodeTool = {
+        name: "execute",
+        description: "Code Mode",
+        inputSchema: { type: "object", properties: {} },
+      }
+      const toolB: AntigravityACP.OpenCodeTool = {
+        name: "subagent",
+        description: "Subagent",
+        inputSchema: { type: "object", properties: {} },
+      }
+      await session.run(
+        {
+          ...turn("ses_primary"),
+          agent: "build",
+          kind: "primary",
+          tools: [toolA],
+          systemPromptAppend: "OpenCode instructions",
+          history: () => ["g1"],
+        },
+        () => {},
+        signal,
+      )
       await session.run({ ...turn("ses_primary"), agent: "build", kind: "title" }, () => {}, signal)
-      expect(opened.length).toBe(2)
-      expect(opened[0]?.sessionID).toBe("ses_primary")
-      expect(opened[0]?.subagent.systemPromptAppend).toBe("append:ses_primary")
-      expect(opened[1]).toBeUndefined()
+      // Adding a new tool mid-session reopens the ACP conversation so `tools/list` refreshes.
+      await session.run(
+        {
+          ...turn("ses_primary"),
+          agent: "build",
+          kind: "primary",
+          tools: [toolA, toolB],
+          systemPromptAppend: "OpenCode instructions",
+          history: () => ["g1", "g2"],
+          seed: () => [{ kind: "text", text: "seeded" }],
+        },
+        () => {},
+        signal,
+      )
 
-      // Primary conversation allows mcp_opencode_subagent without double-prompting `assert`.
+      expect(opened.length).toBe(3)
+      expect(opened[0]?.sessionID).toBe("ses_primary")
+      expect(opened[0]?.tools.map((t) => t.name)).toEqual(["execute"])
+      expect(opened[0]?.systemPromptAppend).toBe("OpenCode instructions")
+      expect(opened[1]).toBeUndefined()
+      expect(opened[2]?.tools.map((t) => t.name)).toEqual(["execute", "subagent"])
+
+      // Primary conversation allows any mcp_opencode_* tool without double-prompting `assert`.
       const decision = (await askPermission({
-        sessionId: openedIDs[0]!,
-        toolCall: { toolCallId: "tc-1", kind: "other", title: `Run ${AntigravityACP.ACP_SUBAGENT_TOOL}` },
+        sessionId: openedIDs[2]!,
+        toolCall: { toolCallId: "tc-1", kind: "other", title: `Run ${AntigravityACP.MCP_TOOL_PREFIX}execute` },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
           { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -1436,73 +1566,35 @@ describe("AntigravitySession", () => {
     }),
   )
 
-  it.effect("makeSubagentBridge describes root sessions, skips depth-limited children, and invokes SubagentTool", () =>
-    Effect.gen(function* () {
-      const sessions = yield* Session.Service
-      const jobs = yield* Job.Service
-      const agents = yield* Agent.Service
-      const config = yield* Config.Service
-      const permission = yield* Permission.Service
-      const models = yield* Model.Service
-      const started: Array<{ parentSessionID: string; childSessionID: string; agent: string }> = []
-      const subagents = SubagentJob.Service.of({
-        start: (recovery) =>
-          Effect.sync(() => {
-            started.push({
-              parentSessionID: recovery.parentSessionID,
-              childSessionID: recovery.childSessionID,
-              agent: recovery.agent,
-            })
-            return {} as Job.Info
-          }),
+  it.effect("makeToolBridge routes calls through HostedTools and converts text and image outputs", () =>
+    Effect.promise(async () => {
+      const bridge = makeToolBridge()
+      const sid = Session.ID.make("ses_hosted_test")
+      const seen: Array<{ name: string; input: unknown }> = []
+      const unregister = HostedTools.register(sid, async (call) => {
+        seen.push({ name: call.name, input: call.input })
+        return {
+          content: [
+            { type: "text", text: "ok" },
+            { type: "file", uri: "data:image/png;base64,QUJD", mime: "image/png", name: "shot.png" },
+            { type: "file", uri: "file:///tmp/out.bin", mime: "application/octet-stream", name: "out.bin" },
+          ],
+        }
       })
-      const generalModel = Model.Ref.make({
-        providerID: Provider.ID.claudeAgent,
-        id: Model.ID.make("opus"),
-        variant: Model.VariantID.make("medium"),
-      })
-      yield* agents.transform((editor) => {
-        editor.update(Agent.ID.make("build"), (agent) => {
-          agent.mode = "primary"
-          agent.permissions.push({ action: "*", resource: "*", effect: "allow" })
-        })
-        editor.update(Agent.ID.make("general"), (agent) => {
-          agent.mode = "subagent"
-          agent.description = "Autonomous coding agent"
-          agent.model = generalModel
-        })
-      })
-      const context = yield* Effect.context<never>()
-      const run = Effect.runPromiseWith(context)
-      const bridge = makeSubagentBridge({ sessions, jobs, agents, config, permission, models, subagents }, run)
-
-      const location = yield* Location.Service
-      const root = yield* sessions.create({ title: "Neon root", location })
-      const availability = yield* Effect.promise(() => bridge.describe(root.id, "build"))
-      expect(availability).toBeDefined()
-      expect(availability?.description).toContain("Available subagents:")
-      expect(availability?.description).toContain("- general: Autonomous coding agent")
-      expect(availability?.systemPromptAppend).toContain(AntigravityACP.ACP_SUBAGENT_TOOL)
-
-      const result = yield* Effect.promise(() =>
-        bridge.call(root.id, "build", {
-          agent: "general",
-          description: "Execute fix",
-          prompt: "Do the coding step.",
-        }),
-      )
-      expect(result.isError).toBeUndefined()
-      expect(result.text).toContain("The subagent is working in the background")
-      expect(started.length).toBe(1)
-      expect(started[0]?.parentSessionID).toBe(root.id)
-      expect(started[0]?.agent).toBe("general")
-
-      const child = yield* sessions.get(Session.ID.make(started[0]!.childSessionID))
-      expect(child.model).toEqual(generalModel)
-
-      // Depth-1 child should not receive the nested subagent bridge under default subagent_depth=1.
-      const childAvail = yield* Effect.promise(() => bridge.describe(started[0]!.childSessionID, "general"))
-      expect(childAvail).toBeUndefined()
+      try {
+        const res = await bridge.call(sid, "execute", { code: "return 1" })
+        expect(res.isError).toBeUndefined()
+        expect(res.content).toEqual([
+          { type: "text", text: "ok" },
+          { type: "image", mimeType: "image/png", data: "QUJD" },
+          { type: "text", text: "[file: out.bin (application/octet-stream)]" },
+        ])
+        expect(seen).toEqual([{ name: "execute", input: { code: "return 1" } }])
+      } finally {
+        unregister()
+      }
+      const afterUnregister = await bridge.call(sid, "execute", { code: "return 1" })
+      expect(afterUnregister.isError).toBe(true)
     }),
   )
 })

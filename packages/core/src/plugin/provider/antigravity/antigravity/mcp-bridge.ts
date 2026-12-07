@@ -3,49 +3,21 @@ export * as AntigravityMcpBridge from "./mcp-bridge.js"
 import { randomBytes } from "node:crypto"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
-import type { AntigravityACP } from "./acp.js"
+import { AntigravityACP } from "./acp.js"
 
 export const SERVER_NAME = "opencode"
-export const SUBAGENT_TOOL = "subagent"
-/** Name Antigravity ACP emits for `subagent` on the `opencode` MCP server. */
-export const ACP_SUBAGENT_TOOL = `mcp_${SERVER_NAME}_${SUBAGENT_TOOL}`
-
-const SUBAGENT_SCHEMA = {
-  type: "object",
-  properties: {
-    agent: {
-      type: "string",
-      description: "The type of specialized OpenCode agent to use for this task.",
-    },
-    description: {
-      type: "string",
-      description: "A short 3-5 word label for the task, displayed to the user.",
-    },
-    prompt: {
-      type: "string",
-      description: "The task for the subagent to perform.",
-    },
-    model: {
-      type: "string",
-      description:
-        'Optional model override ("providerID/modelID" or "providerID/modelID#variant"). Omit to use the agent\'s configured model.',
-    },
-    sessionID: {
-      type: "string",
-      description: "Send a follow-up to an existing OpenCode subagent session. Omit to start a new one.",
-    },
-  },
-  required: ["agent", "description", "prompt"],
-} as const
 
 interface Route {
   readonly sessionID: string
-  readonly agent: string | undefined
-  readonly description: string
+  tools: readonly AntigravityACP.OpenCodeTool[]
 }
 
 export interface Bridge {
-  readonly register: (route: Route) => { readonly token: string; readonly url: string }
+  readonly register: (route: {
+    readonly sessionID: string
+    readonly tools: readonly AntigravityACP.OpenCodeTool[]
+  }) => { readonly token: string; readonly url: string }
+  readonly update: (token: string, tools: readonly AntigravityACP.OpenCodeTool[]) => void
   readonly revoke: (token: string) => void
   readonly close: () => Promise<void>
 }
@@ -60,11 +32,11 @@ interface JsonRpcRequest {
 /**
  * Loopback HTTP MCP server owned by one `agy acp` client.
  *
- * Each primary OpenCode session gets an unguessable `/mcp/<token>` URL so concurrent Antigravity
- * conversations inside the same CLI process route their `subagent` calls back to the exact owning
- * OpenCode session, and closing a conversation revokes its token immediately.
+ * Each primary OpenCode session gets an unguessable `/mcp/<token>` URL exposing the exact same
+ * OpenCode toolset offered to direct LLM providers and `claude-agent`, routed back to the owning
+ * OpenCode session. Closing a conversation revokes its token immediately.
  */
-export async function start(bridge: AntigravityACP.SubagentBridge): Promise<Bridge> {
+export async function start(bridge: AntigravityACP.ToolBridge): Promise<Bridge> {
   const routes = new Map<string, Route>()
   const server = createServer((req, res) => {
     void handle(req, res, routes, bridge).catch((error) => {
@@ -89,8 +61,12 @@ export async function start(bridge: AntigravityACP.SubagentBridge): Promise<Brid
   return {
     register: (route) => {
       const token = randomBytes(16).toString("hex")
-      routes.set(token, route)
+      routes.set(token, { sessionID: route.sessionID, tools: route.tools })
       return { token, url: `http://127.0.0.1:${port}/mcp/${token}` }
+    },
+    update: (token, tools) => {
+      const existing = routes.get(token)
+      if (existing) existing.tools = tools
     },
     revoke: (token) => {
       routes.delete(token)
@@ -107,7 +83,7 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
   routes: ReadonlyMap<string, Route>,
-  bridge: AntigravityACP.SubagentBridge,
+  bridge: AntigravityACP.ToolBridge,
 ): Promise<void> {
   const path = (req.url ?? "").split("?")[0] ?? ""
   const match = /^\/mcp\/([0-9a-f]{32})$/.exec(path)
@@ -166,52 +142,64 @@ async function handle(
       jsonrpc: "2.0",
       id,
       result: {
-        tools: [
-          {
-            name: SUBAGENT_TOOL,
-            description: route.description,
-            inputSchema: SUBAGENT_SCHEMA,
-          },
-        ],
+        tools: route.tools.map((tool) => ({
+          name: AntigravityACP.shortToolName(tool.name),
+          description: tool.description,
+          inputSchema: normalizeInputSchema(tool.inputSchema),
+        })),
       },
     })
     return
   }
   if (method === "tools/call") {
     const params = asRecord(body.params)
-    const toolName = typeof params?.name === "string" ? params.name : ""
-    if (toolName !== SUBAGENT_TOOL) {
+    const requestedName = typeof params?.name === "string" ? params.name : ""
+    const tool = route.tools.find((candidate) => AntigravityACP.shortToolName(candidate.name) === requestedName)
+    if (!tool) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: `Unknown OpenCode MCP tool: ${toolName}` }],
+          content: [{ type: "text", text: `Unknown OpenCode MCP tool: ${requestedName}` }],
           isError: true,
         },
       })
       return
     }
-    const parsed = parseSubagentInput(params?.arguments)
-    if (!parsed.ok) {
+    const rawArgs = params?.arguments === undefined ? {} : asRecord(params.arguments)
+    if (!rawArgs) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: parsed.error }],
+          content: [{ type: "text", text: `Expected an object of arguments for ${tool.name}` }],
           isError: true,
         },
       })
       return
     }
-    const outcome = await bridge.call(route.sessionID, route.agent, parsed.value)
-    sendJson(res, 200, {
-      jsonrpc: "2.0",
-      id,
-      result: {
-        content: [{ type: "text", text: outcome.text }],
-        ...(outcome.isError ? { isError: true } : {}),
-      },
-    })
+    const args = sanitizeArguments(rawArgs, tool.inputSchema)
+    const abort = new AbortController()
+    const onClose = () => abort.abort()
+    res.once("close", onClose)
+    try {
+      const outcome = await bridge.call(route.sessionID, tool.name, args, abort.signal)
+      const content = outcome.content.map((part) =>
+        part.type === "image"
+          ? { type: "image" as const, data: part.data, mimeType: part.mimeType }
+          : { type: "text" as const, text: part.text },
+      )
+      sendJson(res, 200, {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: content.length > 0 ? content : [{ type: "text", text: "" }],
+          ...(outcome.isError ? { isError: true } : {}),
+        },
+      })
+    } finally {
+      res.off("close", onClose)
+    }
     return
   }
   sendJson(res, 200, {
@@ -221,30 +209,43 @@ async function handle(
   })
 }
 
-export function parseSubagentInput(
-  raw: unknown,
-): { readonly ok: true; readonly value: AntigravityACP.SubagentInput } | { readonly ok: false; readonly error: string } {
-  const args = asRecord(raw)
-  if (!args) return { ok: false, error: "Expected an object of arguments for subagent" }
-  const agent = typeof args.agent === "string" ? args.agent.trim() : ""
-  const description = typeof args.description === "string" ? args.description.trim() : ""
-  const prompt = typeof args.prompt === "string" ? args.prompt : ""
-  if (!agent) return { ok: false, error: "subagent requires a non-empty string 'agent'" }
-  if (!description) return { ok: false, error: "subagent requires a non-empty string 'description'" }
-  if (!prompt) return { ok: false, error: "subagent requires a non-empty string 'prompt'" }
-  const model = typeof args.model === "string" && args.model.trim().length > 0 ? args.model.trim() : undefined
-  const sessionID =
-    typeof args.sessionID === "string" && args.sessionID.trim().length > 0 ? args.sessionID.trim() : undefined
-  return {
-    ok: true,
-    value: {
-      agent,
-      description,
-      prompt,
-      ...(model !== undefined ? { model } : {}),
-      ...(sessionID !== undefined ? { sessionID } : {}),
-    },
+/**
+ * Antigravity adds an internal `toolSummary` field to MCP tool calls; strip it unless the
+ * OpenCode tool explicitly declares `toolSummary` in its input schema.
+ */
+export function sanitizeArguments(
+  raw: Record<string, unknown>,
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!("toolSummary" in raw) || AntigravityACP.declaresSchemaProperty(schema, "toolSummary")) return raw
+  const { toolSummary: _ignored, ...rest } = raw
+  return rest
+}
+
+export function normalizeInputSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const sanitized = sanitizeSchemaNode(schema)
+  const obj = asRecord(sanitized) ?? {}
+  if (obj.type === "object") return obj
+  return { type: "object", properties: {}, ...obj }
+}
+
+/**
+ * Gemini rejects bare `{ type: "array" }` schemas without `items` (which can drop an entire MCP
+ * server's tool list); supply a permissive `items` node recursively without altering valid schemas.
+ */
+function sanitizeSchemaNode(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(sanitizeSchemaNode)
+  const obj = asRecord(node)
+  if (!obj) return node
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === "$schema") continue
+    out[key] = sanitizeSchemaNode(value)
   }
+  if (out.type === "array" && out.items === undefined) {
+    out.items = { type: "object", properties: {} }
+  }
+  return out
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

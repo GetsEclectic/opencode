@@ -37,6 +37,10 @@ export interface Request {
   readonly slug?: string
   /** The effort level the variant names, when one was picked. */
   readonly effort?: string
+  /** The OpenCode tools to expose over MCP for primary conversations. */
+  readonly tools?: readonly AntigravityACP.OpenCodeTool[]
+  /** OpenCode instructions and role appended to the conversation's system prompt on `session/new`. */
+  readonly systemPromptAppend?: string
   readonly prompt: readonly AntigravityACP.PromptPart[]
   /**
    * A primary turn's fingerprint of every message group in its prompt, the latest included. Groups
@@ -89,8 +93,8 @@ export interface Options {
    * it, or the user approved it.
    */
   readonly assert?: (check: PermissionCheck) => Promise<boolean>
-  /** Exposes OpenCode's `subagent` tool to primary Antigravity conversations over a local MCP bridge. */
-  readonly subagent?: AntigravityACP.SubagentBridge
+  /** Exposes OpenCode's tools to primary Antigravity conversations over a local MCP bridge. */
+  readonly tools?: AntigravityACP.ToolBridge
   /** Called when the CLI reports a model list that differs from the one known so far. */
   readonly onModels?: (groups: readonly AntigravityCatalog.Group[]) => void
   readonly connect?: (options: AntigravityACP.Options) => Promise<Connection>
@@ -98,6 +102,7 @@ export interface Options {
 
 interface Conversation {
   readonly sessionId: string
+  readonly toolSignature: string
   slug: string | undefined
   /** The fingerprints of the history this conversation holds, unset until its first turn. */
   seen?: readonly string[]
@@ -142,8 +147,8 @@ export const make = (options: Options): Interface => {
   const permit = async (request: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
     const owner = owners.get(request.sessionId)
     if (!owner || !options.assert) return choose(request, false)
-    // OpenCode's `subagent` MCP handler enforces the exact `subagent` permission policy itself.
-    if (options.subagent && isSubagentToolPermission(request)) return choose(request, true)
+    // OpenCode's MCP tool bridge executes through OpenCode's own permission policy.
+    if (options.tools && isOpenCodeToolPermission(request)) return choose(request, true)
     const allowed = await options
       .assert({ sessionID: owner.sessionID, agent: owner.agent, ...toPermission(request) })
       .catch(() => false)
@@ -152,7 +157,7 @@ export const make = (options: Options): Interface => {
 
   const ensure = () => {
     if (client) return client
-    const started = connect({ cwd: options.directory, permission: permit, subagent: options.subagent })
+    const started = connect({ cwd: options.directory, permission: permit, tools: options.tools })
     client = started
     started.then(
       (connection) => connection.closed.then(() => forget(started)),
@@ -190,19 +195,30 @@ export const make = (options: Options): Interface => {
   const slugOf = (request: Request) =>
     request.slug ?? AntigravityCatalog.resolveSlug(groups, request.model, request.effort) ?? request.model
 
-  const conversation = (connection: Connection, sessionID: string, agent?: string) => {
+  const conversation = (
+    connection: Connection,
+    sessionID: string,
+    tools: readonly AntigravityACP.OpenCodeTool[],
+    systemPromptAppend?: string,
+  ) => {
     const existing = conversations.get(sessionID)
     if (existing) return existing
-    const opened = (async (): Promise<Conversation> => {
-      const availability = options.subagent
-        ? await options.subagent.describe(sessionID, agent).catch(() => undefined)
+    const signature = toolSignature(tools)
+    const sessionOptions: AntigravityACP.NewSessionOptions | undefined =
+      (options.tools && tools.length > 0) || systemPromptAppend
+        ? {
+            sessionID,
+            tools: options.tools ? tools : [],
+            ...(systemPromptAppend ? { systemPromptAppend } : {}),
+          }
         : undefined
-      const session = await open(connection, availability ? { sessionID, agent, subagent: availability } : undefined)
-      return {
+    const opened = open(connection, sessionOptions).then(
+      (session): Conversation => ({
         sessionId: session.sessionId,
+        toolSignature: signature,
         slug: session.currentModel,
-      }
-    })()
+      }),
+    )
     conversations.set(sessionID, opened)
     opened.catch(() => {
       if (conversations.get(sessionID) === opened) conversations.delete(sessionID)
@@ -265,6 +281,7 @@ export const make = (options: Options): Interface => {
         const session = await open(connection)
         const chat: Conversation = {
           sessionId: session.sessionId,
+          toolSignature: "",
           slug: session.currentModel,
         }
         try {
@@ -275,18 +292,27 @@ export const make = (options: Options): Interface => {
       }
       // The turns of one OpenCode session run one after another, across the conversations it moves through.
       const result = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
-        let chat = await conversation(connection, sessionID, request.agent)
+        const offered = request.tools ?? []
+        const signature = toolSignature(offered)
+        let chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
         let prompt = request.prompt
+        const toolsChanged = chat.seen !== undefined && chat.toolSignature !== signature
         if (request.history) {
           const history = request.history(chat.seen)
           const holds =
-            chat.seen !== undefined && !chat.spent && chat.seen.every((hash, index) => history[index] === hash)
+            !toolsChanged &&
+            chat.seen !== undefined &&
+            !chat.spent &&
+            chat.seen.every((hash, index) => history[index] === hash)
           if (chat.seen !== undefined && !holds) {
             await drop(sessionID)
-            chat = await conversation(connection, sessionID, request.agent)
+            chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
           }
           if (!holds && request.seed) prompt = request.seed()
           chat.seen = request.history(chat.seen)
+        } else if (toolsChanged) {
+          await drop(sessionID)
+          chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
         }
         owners.set(chat.sessionId, { sessionID, agent: request.agent })
         return turn(connection, chat, { ...request, prompt }, onUpdate, signal)
@@ -358,9 +384,16 @@ function commandOf(input: unknown) {
   return undefined
 }
 
-function isSubagentToolPermission(request: RequestPermissionRequest): boolean {
+function toolSignature(tools: readonly AntigravityACP.OpenCodeTool[]): string {
+  return tools
+    .map((tool) => tool.name)
+    .toSorted()
+    .join("\0")
+}
+
+function isOpenCodeToolPermission(request: RequestPermissionRequest): boolean {
   const title = request.toolCall.title ?? ""
-  return title === AntigravityACP.ACP_SUBAGENT_TOOL || title.includes(AntigravityACP.ACP_SUBAGENT_TOOL)
+  return title.includes(AntigravityACP.MCP_TOOL_PREFIX)
 }
 
 function same(left: readonly AntigravityCatalog.Group[], right: readonly AntigravityCatalog.Group[]) {

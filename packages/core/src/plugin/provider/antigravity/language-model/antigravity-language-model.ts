@@ -4,6 +4,7 @@ import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
   LanguageModelV3FinishReason,
+  LanguageModelV3FunctionTool,
   LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
@@ -18,6 +19,10 @@ export const SESSION_HEADER = "x-opencode-session-id"
 /** Set by the session hook. */
 export const KIND_HEADER = "x-opencode-antigravity-kind"
 export const AGENT_HEADER = "x-opencode-antigravity-agent"
+export const AGENT_OPTION = "antigravityAgent"
+export const INSTRUCTIONS_OPTION = "antigravityInstructions"
+/** Keep appended OpenCode tool/instruction guidance bounded on `session/new`. */
+export const MAX_SYSTEM_APPEND_BYTES = 64_000
 /** Stay safely under `agy acp`'s 192,000-byte prompt truncation ceiling. */
 export const MAX_REQUEST_BYTES = 160_000
 /** Cap serialized history tool payloads so large outputs do not crowd out recent turns. */
@@ -60,6 +65,20 @@ export class Model implements LanguageModelV3 {
     const kind = headers[KIND_HEADER]
     const sessionID = headers[SESSION_HEADER]
     const primary = sessionID !== undefined && (kind === undefined || kind === "primary")
+    const offered: AntigravityACP.OpenCodeTool[] =
+      primary && options.toolChoice?.type !== "none"
+        ? (options.tools ?? [])
+            .filter((tool): tool is LanguageModelV3FunctionTool => tool.type === "function")
+            .map((tool) => ({
+              name: tool.name,
+              description: tool.description ?? "",
+              inputSchema: asSchemaObject(tool.inputSchema),
+            }))
+        : []
+    const role = typeof settings?.[AGENT_OPTION] === "string" ? settings[AGENT_OPTION] : undefined
+    const instructions =
+      typeof settings?.[INSTRUCTIONS_OPTION] === "string" ? settings[INSTRUCTIONS_OPTION] : undefined
+    const systemPromptAppend = primary ? buildSystemPromptAppend(offered, role, instructions) : undefined
     const request: AntigravitySession.Request = {
       sessionID,
       agent: headers[AGENT_HEADER],
@@ -67,6 +86,8 @@ export class Model implements LanguageModelV3 {
       model: this.modelId,
       slug: typeof settings?.slug === "string" ? settings.slug : undefined,
       effort: typeof settings?.effort === "string" ? settings.effort : undefined,
+      ...(offered.length > 0 ? { tools: offered } : {}),
+      ...(systemPromptAppend ? { systemPromptAppend } : {}),
       prompt: readPrompt(options, kind),
       ...(sessionID !== undefined && kind === "compaction"
         ? {
@@ -90,7 +111,7 @@ export class Model implements LanguageModelV3 {
           }
         : {}),
     }
-    const renderer = makeRenderer({ finalOnly: kind !== undefined && kind !== "primary" })
+    const renderer = makeRenderer({ finalOnly: kind !== undefined && kind !== "primary", tools: offered })
     let cancelled = false
     let task: Promise<void>
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
@@ -441,8 +462,11 @@ interface Call {
  * produced them in. Reusing one id would fold every paragraph of the turn into the first part,
  * ahead of all its tool calls.
  */
-export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Renderer {
+export function makeRenderer(
+  options: { readonly finalOnly?: boolean; readonly tools?: readonly AntigravityACP.OpenCodeTool[] } = {},
+): Renderer {
   const calls = new Map<string, Call>()
+  const offeredTools = options.tools ?? []
   let held = ""
   let stepped = false
   let segment = 0
@@ -502,7 +526,7 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
       const reported = update.call
       let call = calls.get(reported.toolCallId)
       const started: LanguageModelV3StreamPart[] = []
-      const normalized = normalizeToolCall(reported, call?.toolName)
+      const normalized = normalizeToolCall(reported, offeredTools, call?.toolName)
       if (!call) {
         call = {
           toolName: normalized.toolName ?? reported.title ?? "unknown",
@@ -538,21 +562,70 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
   }
 }
 
+export function buildSystemPromptAppend(
+  tools: readonly AntigravityACP.OpenCodeTool[],
+  role?: string,
+  instructions?: string,
+): string | undefined {
+  const blocks: string[] = []
+  if (tools.length > 0) {
+    const names = tools.map((tool) => `${AntigravityACP.MCP_TOOL_PREFIX}${AntigravityACP.shortToolName(tool.name)}`)
+    blocks.push(
+      [
+        "<runtime_info>You are running inside OpenCode. Mention this only when asked.</runtime_info>",
+        `OpenCode exposes its full toolset on the \`opencode\` MCP server (${names.join(", ")}).`,
+        "Prefer OpenCode's `mcp_opencode_*` tools over Antigravity's built-in equivalents whenever an OpenCode tool exists (`mcp_opencode_subagent` over `invoke_subagent`, `mcp_opencode_question` over `ask_question`, `mcp_opencode_todowrite` over `update_steps`, and `mcp_opencode_execute` for OpenCode Code Mode tools such as `artifact_create`, `session_send`, `session_search`, `opencode`, `automation`, `machine`, `generate_image`, `generate_video`, etc.) so tool behavior stays consistent across all OpenCode providers.",
+      ].join("\n"),
+    )
+  }
+  if (role && role.trim().length > 0) {
+    blocks.push(`# Agent role (from OpenCode)\n${role.trim()}`)
+  }
+  if (instructions && instructions.trim().length > 0) {
+    blocks.push(instructions.trim())
+  }
+  if (blocks.length === 0) return undefined
+  const joined = blocks.join("\n\n")
+  return trimEntry(joined, MAX_SYSTEM_APPEND_BYTES)
+}
+
+function asSchemaObject(schema: unknown): Record<string, unknown> {
+  return typeof schema === "object" && schema !== null && !Array.isArray(schema)
+    ? (schema as Record<string, unknown>)
+    : { type: "object", properties: {} }
+}
+
 function normalizeToolCall(
   reported: AntigravityACP.ToolCall,
+  tools: readonly AntigravityACP.OpenCodeTool[],
   existingName?: string,
 ): { readonly toolName: string | undefined; readonly args: unknown; readonly title: string | undefined } {
-  const isSubagent = reported.toolName === AntigravityACP.ACP_SUBAGENT_TOOL || existingName === "subagent"
-  if (!isSubagent) return { toolName: reported.toolName, args: reported.args, title: reported.title }
-  const args = stripToolSummary(reported.args)
+  const matched =
+    reported.toolName !== undefined ? AntigravityACP.resolveOpenCodeTool(reported.toolName, tools) : undefined
+  const prefixed = reported.toolName?.startsWith(AntigravityACP.MCP_TOOL_PREFIX) === true
+  const resolvedName =
+    matched?.name ??
+    (prefixed ? reported.toolName!.slice(AntigravityACP.MCP_TOOL_PREFIX.length) : undefined) ??
+    (existingName !== undefined && (tools.some((tool) => tool.name === existingName) || existingName === "subagent")
+      ? existingName
+      : undefined)
+  if (!resolvedName) return { toolName: reported.toolName, args: reported.args, title: reported.title }
+  const keepSummary = matched ? AntigravityACP.declaresSchemaProperty(matched.inputSchema, "toolSummary") : false
+  const args = keepSummary ? reported.args : stripToolSummary(reported.args)
   const description =
-    typeof args === "object" && args !== null && typeof (args as { description?: unknown }).description === "string"
+    resolvedName === "subagent" &&
+    typeof args === "object" &&
+    args !== null &&
+    typeof (args as { description?: unknown }).description === "string"
       ? (args as { description: string }).description
       : undefined
+  const title =
+    description ??
+    (reported.title?.includes(AntigravityACP.MCP_TOOL_PREFIX) ? undefined : reported.title)
   return {
-    toolName: "subagent",
+    toolName: resolvedName,
     args,
-    title: description ?? (reported.title?.includes(AntigravityACP.ACP_SUBAGENT_TOOL) ? undefined : reported.title),
+    title,
   }
 }
 

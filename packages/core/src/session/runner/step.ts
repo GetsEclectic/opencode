@@ -25,6 +25,7 @@ import { SessionModelRequest } from "../model-request.js"
 import { SessionSchema } from "../schema.js"
 import { toSessionError } from "../to-session-error.js"
 import { SessionUsage } from "../usage.js"
+import { HostedTools } from "./hosted-tools.js"
 import { SessionRunnerModel } from "./model.js"
 import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { SessionRunnerRetry } from "./retry.js"
@@ -142,42 +143,111 @@ export const make = Effect.gen(function* () {
       })
     }
 
+    const stepContext = yield* Effect.context<never>()
+    const runHosted = Effect.runPromiseWith(stepContext)
+    const hostedCancels = new Set<Cancel>()
+    const executeHosted: HostedTools.Handler = async (call, signal) => {
+      const cancel = makeCancel()
+      hostedCancels.add(cancel)
+      const onAbort = () => {
+        cancel.trigger()
+      }
+      if (signal) {
+        if (signal.aborted) onAbort()
+        else signal.addEventListener("abort", onAbort, { once: true })
+      }
+      try {
+        return await runHosted(
+          (input.prepared.request.toolChoice?.type === "none"
+            ? Effect.fail(new Tool.Error({ message: "Tools are disabled after the maximum agent steps" }))
+            : input.prepared.executeTool({
+                sessionID: input.sessionID,
+                agent: input.agent,
+                messageID: input.assistantMessageID,
+                call,
+                // Hosted calls publish through providerExecuted stream updates, not local Tool.Called rows.
+                progress: () => Effect.void,
+                cancel: cancel.effect,
+              })
+          ).pipe(
+            Effect.flatMap(toolOutput.truncate),
+            Effect.map((outcome): HostedTools.Outcome => ({ content: outcome.content })),
+            Effect.catchTags({
+              "Tool.Error": (error) =>
+                Effect.succeed<HostedTools.Outcome>({
+                  content: [{ type: "text", text: error.message }],
+                  isError: true,
+                }),
+              "Permission.DeclinedError": (error) =>
+                Effect.succeed<HostedTools.Outcome>({
+                  content: [{ type: "text", text: error.message }],
+                  isError: true,
+                }),
+              "QuestionTool.CancelledError": (error) =>
+                Effect.succeed<HostedTools.Outcome>({
+                  content: [{ type: "text", text: error.message }],
+                  isError: true,
+                }),
+            }),
+            Effect.catchCause((cause) =>
+              Effect.succeed<HostedTools.Outcome>({
+                content: [{ type: "text", text: Cause.pretty(cause) }],
+                isError: true,
+              }),
+            ),
+          ),
+        )
+      } finally {
+        signal?.removeEventListener("abort", onAbort)
+        hostedCancels.delete(cancel)
+      }
+    }
+
     // Provider and tool fibers retain per-source order without a shared writer queue.
     // A local execution starts only after its Tool.Called publication completes.
     // Read to the end, not just the finish event, so the next request can reuse this response.
     // The span covers only the provider stream, so model time separates from tools, which run in this consumer.
-    const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe(
-      Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
-      Stream.runForEach((event) =>
-        Effect.gen(function* () {
-          if (publisher.record().providerFailed) return
-          // Wait here, where cancellation still works, rather than inside the uninterruptible publish.
-          if (!publisher.hasStarted()) yield* Fiber.join(pendingStartSnapshot)
-          yield* publisher.publish(event)
-          if (firstOutputAt === undefined && publisher.record().outputStarted)
-            firstOutputAt = yield* Clock.currentTimeMillis
-          if (event.type !== "tool-call" || event.providerExecuted) return
-          const cancel = makeCancel()
-          toolRuns.push({
-            call: event,
-            cancel,
-            fiber: yield* Effect.uninterruptibleMask((restore) =>
-              restore(executeTool(event, cancel)).pipe(
-                Effect.flatMap(toolOutput.truncate),
-                Effect.flatMap((outcome) => {
-                  if (input.endsTurnTool !== undefined && event.name === input.endsTurnTool) endsTurn = true
-                  return publisher.toolExecution(event.id, event.name, outcome)
-                }),
-                Effect.catchTag("Tool.Error", (error) =>
-                  publisher.failTool(event.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
-                ),
-              ),
-            ).pipe(Effect.forkScoped),
-          })
+    const providerStream = Effect.acquireUseRelease(
+      Effect.sync(() => HostedTools.register(input.sessionID, executeHosted)),
+      () =>
+        llm.stream(input.prepared.request, input.prepared.options).pipe(
+          Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              if (publisher.record().providerFailed) return
+              // Wait here, where cancellation still works, rather than inside the uninterruptible publish.
+              if (!publisher.hasStarted()) yield* Fiber.join(pendingStartSnapshot)
+              yield* publisher.publish(event)
+              if (firstOutputAt === undefined && publisher.record().outputStarted)
+                firstOutputAt = yield* Clock.currentTimeMillis
+              if (event.type !== "tool-call" || event.providerExecuted) return
+              const cancel = makeCancel()
+              toolRuns.push({
+                call: event,
+                cancel,
+                fiber: yield* Effect.uninterruptibleMask((restore) =>
+                  restore(executeTool(event, cancel)).pipe(
+                    Effect.flatMap(toolOutput.truncate),
+                    Effect.flatMap((outcome) => {
+                      if (input.endsTurnTool !== undefined && event.name === input.endsTurnTool) endsTurn = true
+                      return publisher.toolExecution(event.id, event.name, outcome)
+                    }),
+                    Effect.catchTag("Tool.Error", (error) =>
+                      publisher.failTool(event.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
+                    ),
+                  ),
+                ).pipe(Effect.forkScoped),
+              })
+            }),
+          ),
+        ),
+      (release) =>
+        Effect.sync(() => {
+          release()
+          for (const cancel of hostedCancels) cancel.trigger()
+          hostedCancels.clear()
         }),
-      ),
-      Effect.ensuring(publisher.flush()),
-    )
+    ).pipe(Effect.ensuring(publisher.flush()))
 
     // Keep the final tool and Step events uninterruptible, even when the work itself is cancelled.
     return yield* Effect.uninterruptibleMask((restore) =>

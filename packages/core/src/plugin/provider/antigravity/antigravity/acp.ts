@@ -70,37 +70,71 @@ export interface Session {
   readonly currentModel: string | undefined
 }
 
+/** Prefix Antigravity ACP puts on every tool exposed by our `opencode` MCP server. */
+export const MCP_TOOL_PREFIX = "mcp_opencode_"
+
 /** Tool name Antigravity ACP emits for OpenCode's `subagent` MCP tool. */
-export const ACP_SUBAGENT_TOOL = "mcp_opencode_subagent"
+export const ACP_SUBAGENT_TOOL = `${MCP_TOOL_PREFIX}subagent`
 
-export interface SubagentInput {
-  readonly agent: string
-  readonly description: string
-  readonly prompt: string
-  readonly model?: string
-  readonly sessionID?: string
+const MAX_SHORT_NAME = 50
+
+/**
+ * Maps an OpenCode tool name onto a valid, bounded MCP tool identifier for the `opencode` server.
+ * Plain identifiers such as `subagent`, `execute`, `question`, and `todowrite` pass through unchanged.
+ */
+export function shortToolName(name: string): string {
+  if (name.length <= MAX_SHORT_NAME && /^[a-zA-Z0-9_-]+$/.test(name)) return name
+  const sanitized = name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, MAX_SHORT_NAME - 9)
+  return `${sanitized}_${fnv1aHex(name)}`
 }
 
-export interface SubagentAvailability {
-  readonly description: string
-  readonly systemPromptAppend: string
+export function resolveOpenCodeTool(
+  acpToolName: string,
+  tools: readonly OpenCodeTool[],
+): OpenCodeTool | undefined {
+  if (!acpToolName.startsWith(MCP_TOOL_PREFIX)) return undefined
+  const short = acpToolName.slice(MCP_TOOL_PREFIX.length)
+  return tools.find((tool) => shortToolName(tool.name) === short)
 }
 
-export interface SubagentBridge {
-  /** Returns tool metadata and system prompt guidance when this session may spawn OpenCode subagents. */
-  readonly describe: (sessionID: string, agent?: string) => Promise<SubagentAvailability | undefined>
-  /** Executes OpenCode's `subagent` tool on behalf of the owning Antigravity conversation. */
+export function declaresSchemaProperty(schema: Record<string, unknown>, key: string): boolean {
+  const properties = schema.properties
+  return typeof properties === "object" && properties !== null && !Array.isArray(properties) && key in properties
+}
+
+function fnv1aHex(value: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0")
+}
+
+export interface OpenCodeTool {
+  readonly name: string
+  readonly description: string
+  readonly inputSchema: Record<string, unknown>
+}
+
+export type ToolContent =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly mimeType: string; readonly data: string }
+
+export interface ToolBridge {
+  /** Executes any OpenCode tool on behalf of the owning Antigravity conversation. */
   readonly call: (
     sessionID: string,
-    agent: string | undefined,
-    input: SubagentInput,
-  ) => Promise<{ readonly text: string; readonly isError?: boolean }>
+    name: string,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => Promise<{ readonly content: readonly ToolContent[]; readonly isError?: boolean }>
 }
 
 export interface NewSessionOptions {
   readonly sessionID: string
-  readonly agent?: string
-  readonly subagent: SubagentAvailability
+  readonly tools: readonly OpenCodeTool[]
+  readonly systemPromptAppend?: string
 }
 
 export interface Options {
@@ -118,8 +152,8 @@ export interface Options {
   readonly permission?: (
     request: RequestPermissionRequest,
   ) => RequestPermissionResponse | Promise<RequestPermissionResponse>
-  /** Exposes OpenCode's `subagent` tool to primary Antigravity conversations over a local MCP bridge. */
-  readonly subagent?: SubagentBridge
+  /** Exposes OpenCode's tools to primary Antigravity conversations over a local MCP bridge. */
+  readonly tools?: ToolBridge
   /** Reads a file for the agent. The agent may only ask when this is set. */
   readonly readTextFile?: (request: ReadTextFileRequest) => ReadTextFileResponse | Promise<ReadTextFileResponse>
   /** Writes a file for the agent. The agent may only ask when this is set. */

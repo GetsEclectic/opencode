@@ -19,7 +19,7 @@ import {
   type Options,
   type PromptPart,
   type Session,
-  type SubagentBridge,
+  type ToolBridge,
   type Turn,
   type Update,
 } from "./acp.js"
@@ -49,7 +49,7 @@ export class Client {
     readonly closed: Promise<void>,
     /** Whether the agent accepts image content in a prompt. */
     private readonly images: boolean,
-    private readonly subagent: SubagentBridge | undefined,
+    private readonly tools: ToolBridge | undefined,
   ) {}
 
   static async start(options: Options = {}): Promise<Client> {
@@ -102,7 +102,7 @@ export class Client {
       },
       closed,
       initialize.agentCapabilities?.promptCapabilities?.image === true,
-      options.subagent,
+      options.tools,
     )
     void closed.then(() => client.closeBridge())
     return client
@@ -114,7 +114,7 @@ export class Client {
 
   private ensureBridge(): Promise<AntigravityMcpBridge.Bridge> {
     if (!this.bridge) {
-      const started = AntigravityMcpBridge.start(this.subagent!)
+      const started = AntigravityMcpBridge.start(this.tools!)
       this.bridge = started
       started.catch(() => {
         if (this.bridge === started) this.bridge = undefined
@@ -133,40 +133,51 @@ export class Client {
   }
 
   async newSession(cwd: string, options?: NewSessionOptions): Promise<Session> {
-    if (!options || !this.subagent) {
+    const attachMcp = Boolean(options && options.tools.length > 0 && this.tools)
+    const systemPromptAppend = options?.systemPromptAppend
+    if (!attachMcp && !systemPromptAppend) {
       const response = await this.connection.newSession({ cwd, mcpServers: [] })
       return toSession(response)
     }
-    const bridge = await this.ensureBridge()
-    const registered = bridge.register({
-      sessionID: options.sessionID,
-      agent: options.agent,
-      description: options.subagent.description,
-    })
+    let registered: { readonly token: string; readonly url: string } | undefined
+    let bridge: AntigravityMcpBridge.Bridge | undefined
+    if (attachMcp) {
+      bridge = await this.ensureBridge()
+      registered = bridge.register({
+        sessionID: options!.sessionID,
+        tools: options!.tools,
+      })
+    }
     try {
       const response = await this.connection.newSession({
         cwd,
-        mcpServers: [
-          {
-            type: "http",
-            name: AntigravityMcpBridge.SERVER_NAME,
-            url: registered.url,
-            headers: [],
-          },
-        ],
-        _meta: {
-          antigravity: {
-            systemPrompt: {
-              append: options.subagent.systemPromptAppend,
-            },
-          },
-        },
+        mcpServers: registered
+          ? [
+              {
+                type: "http",
+                name: AntigravityMcpBridge.SERVER_NAME,
+                url: registered.url,
+                headers: [],
+              },
+            ]
+          : [],
+        ...(systemPromptAppend
+          ? {
+              _meta: {
+                antigravity: {
+                  systemPrompt: {
+                    append: systemPromptAppend,
+                  },
+                },
+              },
+            }
+          : {}),
       })
       const session = toSession(response)
-      this.tokens.set(session.sessionId, registered.token)
+      if (registered) this.tokens.set(session.sessionId, registered.token)
       return session
     } catch (error) {
-      bridge.revoke(registered.token)
+      if (registered && bridge) bridge.revoke(registered.token)
       throw error
     }
   }
