@@ -9,7 +9,7 @@ import type {
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
 import { Provider } from "@opencode/schema/provider"
-import type { AntigravityACP } from "../antigravity/acp.js"
+import { AntigravityACP } from "../antigravity/acp.js"
 import type { AntigravitySession } from "../antigravity/session.js"
 import { Fingerprint } from "../../claude-agent/sync/fingerprint.js"
 
@@ -502,11 +502,12 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
       const reported = update.call
       let call = calls.get(reported.toolCallId)
       const started: LanguageModelV3StreamPart[] = []
+      const normalized = normalizeToolCall(reported, call?.toolName)
       if (!call) {
         call = {
-          toolName: reported.toolName ?? reported.title ?? "unknown",
-          args: reported.args,
-          title: reported.title,
+          toolName: normalized.toolName ?? reported.title ?? "unknown",
+          args: normalized.args,
+          title: normalized.title,
           settled: false,
         }
         calls.set(reported.toolCallId, call)
@@ -517,8 +518,8 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
           providerExecuted: true,
         })
       } else if (!call.settled) {
-        if (reported.args !== undefined) call.args = reported.args
-        if (reported.title !== undefined) call.title = reported.title
+        if (normalized.args !== undefined) call.args = normalized.args
+        if (normalized.title !== undefined) call.title = normalized.title
       }
       if (call.settled) return started
       if (reported.status === "completed") return [...started, ...settle(reported.toolCallId, call, "completed", false)]
@@ -535,6 +536,31 @@ export function makeRenderer(options: { readonly finalOnly?: boolean } = {}): Re
       ]
     },
   }
+}
+
+function normalizeToolCall(
+  reported: AntigravityACP.ToolCall,
+  existingName?: string,
+): { readonly toolName: string | undefined; readonly args: unknown; readonly title: string | undefined } {
+  const isSubagent = reported.toolName === AntigravityACP.ACP_SUBAGENT_TOOL || existingName === "subagent"
+  if (!isSubagent) return { toolName: reported.toolName, args: reported.args, title: reported.title }
+  const args = stripToolSummary(reported.args)
+  const description =
+    typeof args === "object" && args !== null && typeof (args as { description?: unknown }).description === "string"
+      ? (args as { description: string }).description
+      : undefined
+  return {
+    toolName: "subagent",
+    args,
+    title: description ?? (reported.title?.includes(AntigravityACP.ACP_SUBAGENT_TOOL) ? undefined : reported.title),
+  }
+}
+
+function stripToolSummary(args: unknown): unknown {
+  if (typeof args !== "object" || args === null || Array.isArray(args)) return args
+  if (!("toolSummary" in args)) return args
+  const { toolSummary: _ignored, ...rest } = args as Record<string, unknown>
+  return rest
 }
 
 /** A turn cut off by its budget, or refused, must not look like a normal finish. */

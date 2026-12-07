@@ -1,7 +1,7 @@
 export * as AntigravitySession from "./session.js"
 
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk"
-import type { AntigravityACP } from "./acp.js"
+import { AntigravityACP } from "./acp.js"
 import { AntigravityCatalog } from "./catalog.js"
 
 /**
@@ -69,7 +69,7 @@ export interface PermissionCheck {
 /** The part of the ACP client the sessions use, so tests can run without the CLI. */
 export interface Connection {
   readonly closed: Promise<void>
-  readonly newSession: (cwd: string) => Promise<AntigravityACP.Session>
+  readonly newSession: (cwd: string, options?: AntigravityACP.NewSessionOptions) => Promise<AntigravityACP.Session>
   readonly setModel: (sessionId: string, modelId: string) => Promise<void>
   readonly closeSession: (sessionId: string) => Promise<void>
   readonly prompt: (
@@ -89,6 +89,8 @@ export interface Options {
    * it, or the user approved it.
    */
   readonly assert?: (check: PermissionCheck) => Promise<boolean>
+  /** Exposes OpenCode's `subagent` tool to primary Antigravity conversations over a local MCP bridge. */
+  readonly subagent?: AntigravityACP.SubagentBridge
   /** Called when the CLI reports a model list that differs from the one known so far. */
   readonly onModels?: (groups: readonly AntigravityCatalog.Group[]) => void
   readonly connect?: (options: AntigravityACP.Options) => Promise<Connection>
@@ -140,6 +142,8 @@ export const make = (options: Options): Interface => {
   const permit = async (request: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
     const owner = owners.get(request.sessionId)
     if (!owner || !options.assert) return choose(request, false)
+    // OpenCode's `subagent` MCP handler enforces the exact `subagent` permission policy itself.
+    if (options.subagent && isSubagentToolPermission(request)) return choose(request, true)
     const allowed = await options
       .assert({ sessionID: owner.sessionID, agent: owner.agent, ...toPermission(request) })
       .catch(() => false)
@@ -148,7 +152,7 @@ export const make = (options: Options): Interface => {
 
   const ensure = () => {
     if (client) return client
-    const started = connect({ cwd: options.directory, permission: permit })
+    const started = connect({ cwd: options.directory, permission: permit, subagent: options.subagent })
     client = started
     started.then(
       (connection) => connection.closed.then(() => forget(started)),
@@ -157,8 +161,8 @@ export const make = (options: Options): Interface => {
     return started
   }
 
-  const open = async (connection: Connection) => {
-    const session = await connection.newSession(options.directory)
+  const open = async (connection: Connection, sessionOptions?: AntigravityACP.NewSessionOptions) => {
+    const session = await connection.newSession(options.directory, sessionOptions)
     const known = new Map(
       groups.flatMap((group) => (group.contextWindow === undefined ? [] : [[group.id, group.contextWindow] as const])),
     )
@@ -186,15 +190,19 @@ export const make = (options: Options): Interface => {
   const slugOf = (request: Request) =>
     request.slug ?? AntigravityCatalog.resolveSlug(groups, request.model, request.effort) ?? request.model
 
-  const conversation = (connection: Connection, sessionID: string) => {
+  const conversation = (connection: Connection, sessionID: string, agent?: string) => {
     const existing = conversations.get(sessionID)
     if (existing) return existing
-    const opened = open(connection).then(
-      (session): Conversation => ({
+    const opened = (async (): Promise<Conversation> => {
+      const availability = options.subagent
+        ? await options.subagent.describe(sessionID, agent).catch(() => undefined)
+        : undefined
+      const session = await open(connection, availability ? { sessionID, agent, subagent: availability } : undefined)
+      return {
         sessionId: session.sessionId,
         slug: session.currentModel,
-      }),
-    )
+      }
+    })()
     conversations.set(sessionID, opened)
     opened.catch(() => {
       if (conversations.get(sessionID) === opened) conversations.delete(sessionID)
@@ -267,7 +275,7 @@ export const make = (options: Options): Interface => {
       }
       // The turns of one OpenCode session run one after another, across the conversations it moves through.
       const result = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
-        let chat = await conversation(connection, sessionID)
+        let chat = await conversation(connection, sessionID, request.agent)
         let prompt = request.prompt
         if (request.history) {
           const history = request.history(chat.seen)
@@ -275,7 +283,7 @@ export const make = (options: Options): Interface => {
             chat.seen !== undefined && !chat.spent && chat.seen.every((hash, index) => history[index] === hash)
           if (chat.seen !== undefined && !holds) {
             await drop(sessionID)
-            chat = await conversation(connection, sessionID)
+            chat = await conversation(connection, sessionID, request.agent)
           }
           if (!holds && request.seed) prompt = request.seed()
           chat.seen = request.history(chat.seen)
@@ -348,6 +356,11 @@ function commandOf(input: unknown) {
   if (typeof command === "string" && command.length > 0) return command
   if (Array.isArray(command) && command.every((part) => typeof part === "string")) return command.join(" ")
   return undefined
+}
+
+function isSubagentToolPermission(request: RequestPermissionRequest): boolean {
+  const title = request.toolCall.title ?? ""
+  return title === AntigravityACP.ACP_SUBAGENT_TOOL || title.includes(AntigravityACP.ACP_SUBAGENT_TOOL)
 }
 
 function same(left: readonly AntigravityCatalog.Group[], right: readonly AntigravityCatalog.Group[]) {

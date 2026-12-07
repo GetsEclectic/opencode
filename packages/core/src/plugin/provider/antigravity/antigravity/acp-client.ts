@@ -12,7 +12,18 @@ import { spawn } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { Schema } from "effect"
-import { Failed, type AgentInfo, type Options, type PromptPart, type Session, type Turn, type Update } from "./acp.js"
+import {
+  Failed,
+  type AgentInfo,
+  type NewSessionOptions,
+  type Options,
+  type PromptPart,
+  type Session,
+  type SubagentBridge,
+  type Turn,
+  type Update,
+} from "./acp.js"
+import { AntigravityMcpBridge } from "./mcp-bridge.js"
 
 // The CLI answers `session/new` and `session/resume` with the session and the models it may use.
 const SessionPayload = Schema.Struct({
@@ -27,6 +38,9 @@ const SessionPayload = Schema.Struct({
 
 /** Owns the `agy acp` child process, which speaks JSON-RPC over stdio, until it is closed. */
 export class Client {
+  private bridge: Promise<AntigravityMcpBridge.Bridge> | undefined
+  private readonly tokens = new Map<string, string>()
+
   private constructor(
     private readonly connection: ClientSideConnection,
     private readonly child: ChildProcess,
@@ -35,6 +49,7 @@ export class Client {
     readonly closed: Promise<void>,
     /** Whether the agent accepts image content in a prompt. */
     private readonly images: boolean,
+    private readonly subagent: SubagentBridge | undefined,
   ) {}
 
   static async start(options: Options = {}): Promise<Client> {
@@ -77,7 +92,7 @@ export class Client {
       child.kill("SIGTERM")
       throw new Failed({ message: message(cause), cause })
     }
-    return new Client(
+    const client = new Client(
       connection,
       child,
       listeners,
@@ -87,16 +102,73 @@ export class Client {
       },
       closed,
       initialize.agentCapabilities?.promptCapabilities?.image === true,
+      options.subagent,
     )
+    void closed.then(() => client.closeBridge())
+    return client
   }
 
   get agent(): AgentInfo {
     return this.info
   }
 
-  async newSession(cwd: string): Promise<Session> {
-    const response = await this.connection.newSession({ cwd, mcpServers: [] })
-    return toSession(response)
+  private ensureBridge(): Promise<AntigravityMcpBridge.Bridge> {
+    if (!this.bridge) {
+      const started = AntigravityMcpBridge.start(this.subagent!)
+      this.bridge = started
+      started.catch(() => {
+        if (this.bridge === started) this.bridge = undefined
+      })
+    }
+    return this.bridge
+  }
+
+  private async closeBridge(): Promise<void> {
+    const current = this.bridge
+    this.bridge = undefined
+    this.tokens.clear()
+    if (!current) return
+    const bridge = await current.catch(() => undefined)
+    await bridge?.close().catch(() => {})
+  }
+
+  async newSession(cwd: string, options?: NewSessionOptions): Promise<Session> {
+    if (!options || !this.subagent) {
+      const response = await this.connection.newSession({ cwd, mcpServers: [] })
+      return toSession(response)
+    }
+    const bridge = await this.ensureBridge()
+    const registered = bridge.register({
+      sessionID: options.sessionID,
+      agent: options.agent,
+      description: options.subagent.description,
+    })
+    try {
+      const response = await this.connection.newSession({
+        cwd,
+        mcpServers: [
+          {
+            type: "http",
+            name: AntigravityMcpBridge.SERVER_NAME,
+            url: registered.url,
+            headers: [],
+          },
+        ],
+        _meta: {
+          antigravity: {
+            systemPrompt: {
+              append: options.subagent.systemPromptAppend,
+            },
+          },
+        },
+      })
+      const session = toSession(response)
+      this.tokens.set(session.sessionId, registered.token)
+      return session
+    } catch (error) {
+      bridge.revoke(registered.token)
+      throw error
+    }
   }
 
   async resume(sessionId: string, cwd: string): Promise<Session> {
@@ -110,6 +182,12 @@ export class Client {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    const token = this.tokens.get(sessionId)
+    if (token !== undefined) {
+      this.tokens.delete(sessionId)
+      const bridge = await this.bridge?.catch(() => undefined)
+      bridge?.revoke(token)
+    }
     await this.connection.closeSession({ sessionId })
   }
 
@@ -174,6 +252,7 @@ export class Client {
   }
 
   async close(): Promise<void> {
+    await this.closeBridge()
     this.child.stdin?.end()
     this.child.kill("SIGTERM")
   }

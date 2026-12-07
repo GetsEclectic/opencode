@@ -70,6 +70,39 @@ export interface Session {
   readonly currentModel: string | undefined
 }
 
+/** Tool name Antigravity ACP emits for OpenCode's `subagent` MCP tool. */
+export const ACP_SUBAGENT_TOOL = "mcp_opencode_subagent"
+
+export interface SubagentInput {
+  readonly agent: string
+  readonly description: string
+  readonly prompt: string
+  readonly model?: string
+  readonly sessionID?: string
+}
+
+export interface SubagentAvailability {
+  readonly description: string
+  readonly systemPromptAppend: string
+}
+
+export interface SubagentBridge {
+  /** Returns tool metadata and system prompt guidance when this session may spawn OpenCode subagents. */
+  readonly describe: (sessionID: string, agent?: string) => Promise<SubagentAvailability | undefined>
+  /** Executes OpenCode's `subagent` tool on behalf of the owning Antigravity conversation. */
+  readonly call: (
+    sessionID: string,
+    agent: string | undefined,
+    input: SubagentInput,
+  ) => Promise<{ readonly text: string; readonly isError?: boolean }>
+}
+
+export interface NewSessionOptions {
+  readonly sessionID: string
+  readonly agent?: string
+  readonly subagent: SubagentAvailability
+}
+
 export interface Options {
   /** The Antigravity CLI to run. Defaults to "agy" on PATH. */
   readonly command?: string
@@ -85,6 +118,8 @@ export interface Options {
   readonly permission?: (
     request: RequestPermissionRequest,
   ) => RequestPermissionResponse | Promise<RequestPermissionResponse>
+  /** Exposes OpenCode's `subagent` tool to primary Antigravity conversations over a local MCP bridge. */
+  readonly subagent?: SubagentBridge
   /** Reads a file for the agent. The agent may only ask when this is set. */
   readonly readTextFile?: (request: ReadTextFileRequest) => ReadTextFileResponse | Promise<ReadTextFileResponse>
   /** Writes a file for the agent. The agent may only ask when this is set. */
