@@ -70,11 +70,17 @@ export interface Session {
   readonly currentModel: string | undefined
 }
 
-/** Prefix Antigravity ACP puts on every tool exposed by our `opencode` MCP server. */
+/**
+ * Prefix Antigravity ACP puts on every tool exposed by our `opencode` MCP server. `agy acp` may also append
+ * an 8-hex-char server suffix, so a live tool name can be `mcp_opencode_5ddde4b8_execute`; use
+ * `openCodeToolShortName` rather than slicing this prefix off.
+ */
 export const MCP_TOOL_PREFIX = "mcp_opencode_"
 
-/** Tool name Antigravity ACP emits for OpenCode's `subagent` MCP tool. */
+/** Unsuffixed tool name Antigravity ACP may emit for OpenCode's `subagent` MCP tool. */
 export const ACP_SUBAGENT_TOOL = `${MCP_TOOL_PREFIX}subagent`
+
+const SERVER_SUFFIX = /^[0-9a-f]{8}_/
 
 const MAX_SHORT_NAME = 50
 
@@ -92,9 +98,21 @@ export function resolveOpenCodeTool(
   acpToolName: string,
   tools: readonly OpenCodeTool[],
 ): OpenCodeTool | undefined {
+  const short = openCodeToolShortName(acpToolName, tools)
+  if (short === undefined) return undefined
+  return tools.find((tool) => shortToolName(tool.name) === short)
+}
+
+/**
+ * The MCP tool name inside an ACP `mcp_opencode_` tool name, or undefined for any other tool. An exact match
+ * against an offered tool wins, so an OpenCode tool whose own name starts with 8 hex chars and `_` still resolves;
+ * otherwise the optional 8-hex-char server suffix `agy acp` inserts is dropped.
+ */
+export function openCodeToolShortName(acpToolName: string, tools: readonly OpenCodeTool[] = []): string | undefined {
   if (!acpToolName.startsWith(MCP_TOOL_PREFIX)) return undefined
   const short = acpToolName.slice(MCP_TOOL_PREFIX.length)
-  return tools.find((tool) => shortToolName(tool.name) === short)
+  if (tools.some((tool) => shortToolName(tool.name) === short)) return short
+  return short.replace(SERVER_SUFFIX, "")
 }
 
 export function declaresSchemaProperty(schema: Record<string, unknown>, key: string): boolean {

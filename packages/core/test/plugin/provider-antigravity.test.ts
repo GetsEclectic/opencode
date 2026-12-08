@@ -1368,6 +1368,178 @@ describe("AntigravitySession", () => {
     }),
   )
 
+  it.effect("resolves OpenCode tools whether or not agy inserts its 8-hex server suffix", () =>
+    Effect.sync(() => {
+      const longName = "github.create_issue_with_a_really_long_descriptive_name_for_testing"
+      const offered: AntigravityACP.OpenCodeTool[] = [
+        { name: "execute", description: "Run Code Mode", inputSchema: { type: "object", properties: {} } },
+        { name: "subagent", description: "Spawn subagent", inputSchema: { type: "object", properties: {} } },
+        { name: longName, description: "Long", inputSchema: { type: "object", properties: {} } },
+        { name: "deadbeef_tool", description: "Hex-looking name", inputSchema: { type: "object", properties: {} } },
+      ]
+      const resolve = (name: string) => AntigravityACP.resolveOpenCodeTool(name, offered)?.name
+      const longShort = AntigravityACP.shortToolName(longName)
+      expect(longShort).not.toBe(longName)
+
+      expect(resolve("mcp_opencode_execute")).toBe("execute")
+      expect(resolve("mcp_opencode_5ddde4b8_execute")).toBe("execute")
+      expect(resolve(AntigravityACP.ACP_SUBAGENT_TOOL)).toBe("subagent")
+      expect(resolve("mcp_opencode_5ddde4b8_subagent")).toBe("subagent")
+      expect(resolve(`mcp_opencode_${longShort}`)).toBe(longName)
+      expect(resolve(`mcp_opencode_5ddde4b8_${longShort}`)).toBe(longName)
+      // An offered name that itself looks like a server suffix wins over stripping it.
+      expect(resolve("mcp_opencode_deadbeef_tool")).toBe("deadbeef_tool")
+      expect(resolve("mcp_opencode_5ddde4b8_deadbeef_tool")).toBe("deadbeef_tool")
+
+      expect(resolve("mcp_other_5ddde4b8_execute")).toBeUndefined()
+      expect(resolve("mcp_opencode_5ddde4b8_unknown")).toBeUndefined()
+      expect(resolve("execute")).toBeUndefined()
+
+      expect(AntigravityACP.openCodeToolShortName("mcp_opencode_5ddde4b8_question")).toBe("question")
+      expect(AntigravityACP.openCodeToolShortName("mcp_opencode_question")).toBe("question")
+      // Only exactly 8 lowercase hex chars count as the server suffix.
+      expect(AntigravityACP.openCodeToolShortName("mcp_opencode_5ddde4b_execute")).toBe("5ddde4b_execute")
+      expect(AntigravityACP.openCodeToolShortName("mcp_other_5ddde4b8_execute")).toBeUndefined()
+    }),
+  )
+
+  it.effect("normalizes suffixed mcp_opencode_<hash>_* tool calls into native OpenCode parts", () =>
+    Effect.sync(() => {
+      const offered: AntigravityACP.OpenCodeTool[] = [
+        { name: "subagent", description: "Spawn subagent", inputSchema: { type: "object", properties: {} } },
+        { name: "execute", description: "Run Code Mode", inputSchema: { type: "object", properties: {} } },
+      ]
+      const renderer = AntigravityLanguageModel.makeRenderer({ tools: offered })
+      const parts = [
+        ...renderer.push({
+          kind: "tool-call",
+          call: {
+            toolCallId: "call-exec-h",
+            toolName: "mcp_opencode_5ddde4b8_execute",
+            args: { code: "return 42", toolSummary: "Run snippet" },
+            status: "in_progress",
+            title: "Run mcp_opencode_5ddde4b8_execute",
+          },
+        }),
+        ...renderer.push({
+          kind: "tool-call-update",
+          call: {
+            toolCallId: "call-exec-h",
+            toolName: "mcp_opencode_5ddde4b8_execute",
+            status: "completed",
+            title: "Run mcp_opencode_5ddde4b8_execute",
+          },
+        }),
+        ...renderer.push({
+          kind: "tool-call",
+          call: {
+            toolCallId: "call-sub-h",
+            toolName: "mcp_opencode_5ddde4b8_subagent",
+            args: { agent: "general", description: "Fix it", prompt: "Go", toolSummary: "Delegate" },
+            status: "completed",
+            title: "Run mcp_opencode_5ddde4b8_subagent",
+          },
+        }),
+        // An OpenCode tool the turn did not offer still loses both prefix and server suffix.
+        ...renderer.push({
+          kind: "tool-call",
+          call: {
+            toolCallId: "call-q-h",
+            toolName: "mcp_opencode_5ddde4b8_question",
+            args: { questions: [], toolSummary: "Ask" },
+            status: "completed",
+            title: "Run mcp_opencode_5ddde4b8_question",
+          },
+        }),
+        ...renderer.push({
+          kind: "tool-call",
+          call: {
+            toolCallId: "call-other",
+            toolName: "mcp_other_5ddde4b8_execute",
+            args: { code: "x", toolSummary: "kept" },
+            status: "completed",
+            title: "Run other",
+          },
+        }),
+        ...renderer.end(),
+      ]
+      expect(parts).toEqual([
+        { type: "tool-input-start", id: "call-exec-h", toolName: "execute", providerExecuted: true },
+        {
+          type: "tool-call",
+          toolCallId: "call-exec-h",
+          toolName: "execute",
+          input: JSON.stringify({ code: "return 42" }),
+          providerExecuted: true,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call-exec-h",
+          toolName: "execute",
+          result: { status: "completed", title: "execute" },
+          isError: false,
+        },
+        { type: "tool-input-start", id: "call-sub-h", toolName: "subagent", providerExecuted: true },
+        {
+          type: "tool-call",
+          toolCallId: "call-sub-h",
+          toolName: "subagent",
+          input: JSON.stringify({ agent: "general", description: "Fix it", prompt: "Go" }),
+          providerExecuted: true,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call-sub-h",
+          toolName: "subagent",
+          result: { status: "completed", title: "Fix it" },
+          isError: false,
+        },
+        { type: "tool-input-start", id: "call-q-h", toolName: "question", providerExecuted: true },
+        {
+          type: "tool-call",
+          toolCallId: "call-q-h",
+          toolName: "question",
+          input: JSON.stringify({ questions: [] }),
+          providerExecuted: true,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call-q-h",
+          toolName: "question",
+          result: { status: "completed", title: "question" },
+          isError: false,
+        },
+        { type: "tool-input-start", id: "call-other", toolName: "mcp_other_5ddde4b8_execute", providerExecuted: true },
+        {
+          type: "tool-call",
+          toolCallId: "call-other",
+          toolName: "mcp_other_5ddde4b8_execute",
+          input: JSON.stringify({ code: "x", toolSummary: "kept" }),
+          providerExecuted: true,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call-other",
+          toolName: "mcp_other_5ddde4b8_execute",
+          result: { status: "completed", title: "Run other" },
+          isError: false,
+        },
+      ])
+    }),
+  )
+
+  it.effect("system prompt names OpenCode tools without assuming an unsuffixed MCP prefix", () =>
+    Effect.sync(() => {
+      const prompt = AntigravityLanguageModel.buildSystemPromptAppend([
+        { name: "execute", description: "Run Code Mode", inputSchema: { type: "object", properties: {} } },
+        { name: "subagent", description: "Spawn subagent", inputSchema: { type: "object", properties: {} } },
+      ])
+      expect(prompt).toContain("MCP server (execute, subagent)")
+      expect(prompt).toContain("mcp_opencode_<id>_execute")
+      expect(prompt).not.toContain("mcp_opencode_subagent")
+    }),
+  )
+
   it.effect("serves all OpenCode tools over loopback MCP, maps dotted names, supports images, and revokes tokens", () =>
     Effect.promise(async () => {
       const received: Array<{ sessionID: string; name: string; input: Record<string, unknown> }> = []

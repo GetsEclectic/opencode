@@ -569,12 +569,12 @@ export function buildSystemPromptAppend(
 ): string | undefined {
   const blocks: string[] = []
   if (tools.length > 0) {
-    const names = tools.map((tool) => `${AntigravityACP.MCP_TOOL_PREFIX}${AntigravityACP.shortToolName(tool.name)}`)
+    const names = tools.map((tool) => AntigravityACP.shortToolName(tool.name))
     blocks.push(
       [
         "<runtime_info>You are running inside OpenCode. Mention this only when asked.</runtime_info>",
-        `OpenCode exposes its full toolset on the \`opencode\` MCP server (${names.join(", ")}).`,
-        "Prefer OpenCode's `mcp_opencode_*` tools over Antigravity's built-in equivalents whenever an OpenCode tool exists (`mcp_opencode_subagent` over `invoke_subagent`, `mcp_opencode_question` over `ask_question`, `mcp_opencode_todowrite` over `update_steps`, and `mcp_opencode_execute` for OpenCode Code Mode tools such as `artifact_create`, `session_send`, `session_search`, `opencode`, `automation`, `machine`, `generate_image`, `generate_video`, etc.) so tool behavior stays consistent across all OpenCode providers.",
+        `OpenCode exposes its full toolset on the \`opencode\` MCP server (${names.join(", ")}); they appear as \`mcp_opencode_*\` tools, possibly with a server id segment such as \`mcp_opencode_<id>_execute\`.`,
+        "Prefer these OpenCode tools over Antigravity's built-in equivalents whenever one exists (OpenCode `subagent` over `invoke_subagent`, `question` over `ask_question`, `todowrite` over `update_steps`, and `execute` for OpenCode Code Mode tools such as `artifact_create`, `session_send`, `session_search`, `opencode`, `automation`, `machine`, `generate_image`, `generate_video`, etc.) so tool behavior stays consistent across all OpenCode providers.",
       ].join("\n"),
     )
   }
@@ -602,10 +602,9 @@ function normalizeToolCall(
 ): { readonly toolName: string | undefined; readonly args: unknown; readonly title: string | undefined } {
   const matched =
     reported.toolName !== undefined ? AntigravityACP.resolveOpenCodeTool(reported.toolName, tools) : undefined
-  const prefixed = reported.toolName?.startsWith(AntigravityACP.MCP_TOOL_PREFIX) === true
   const resolvedName =
     matched?.name ??
-    (prefixed ? reported.toolName!.slice(AntigravityACP.MCP_TOOL_PREFIX.length) : undefined) ??
+    (reported.toolName !== undefined ? AntigravityACP.openCodeToolShortName(reported.toolName, tools) : undefined) ??
     (existingName !== undefined && (tools.some((tool) => tool.name === existingName) || existingName === "subagent")
       ? existingName
       : undefined)
