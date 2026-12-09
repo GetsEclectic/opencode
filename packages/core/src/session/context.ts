@@ -73,8 +73,14 @@ export interface Interface {
     session: SessionSchema.Info,
     request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
   ) => Effect.Effect<SessionRunnerModel.Resolved, SessionRunnerModel.Error>
-  /** Selects auxiliary title capabilities without instruction or tool preflight. */
-  readonly selectTitle: (session: SessionSchema.Info) => Effect.Effect<
+  /**
+   * Selects auxiliary title capabilities without instruction or tool preflight. `agent` names another one-shot
+   * auxiliary agent that selects its model the same way, such as `suggest`; it defaults to `title`.
+   */
+  readonly selectTitle: (
+    session: SessionSchema.Info,
+    agent?: Agent.ID,
+  ) => Effect.Effect<
     | {
         readonly agent: Agent.Info
         readonly primary: SessionRunnerModel.Resolved | undefined
@@ -122,8 +128,11 @@ const layer = Layer.effect(
       request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
     ) => models.resolve(session, model.available, request).pipe(Effect.map(signatures.apply))
 
-    const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (session: SessionSchema.Info) {
-      const agent = yield* agents.get(Agent.ID.make("title"))
+    const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (
+      session: SessionSchema.Info,
+      agentID: Agent.ID = Agent.ID.make("title"),
+    ) {
+      const agent = yield* agents.get(agentID)
       if (!agent) return
       const primary = yield* resolveModel(session, { kind: "title", agent: agent.id }).pipe(
         Effect.orElseSucceed(() => undefined),

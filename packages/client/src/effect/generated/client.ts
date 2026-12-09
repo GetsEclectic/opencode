@@ -63,6 +63,8 @@ import type {
   SessionContextOutput,
   SessionDiffInput,
   SessionDiffOutput,
+  SessionSuggestionsInput,
+  SessionSuggestionsOutput,
   SessionInboxListInput,
   SessionInboxListOutput,
   SessionInboxCancelInput,
@@ -707,6 +709,14 @@ const EndpointSessionDiff = (raw: RawClient["server.session"]) => (input: Sessio
     ),
   )
 
+const EndpointSessionSuggestions = (raw: RawClient["server.session"]) => (input: SessionSuggestionsInput) =>
+  preserveEffect<SessionSuggestionsOutput>()(
+    raw["session.suggestions"]({ params: { sessionID: input["sessionID"] } }).pipe(
+      Effect.mapError(mapClientError),
+      Effect.map((value) => value.data),
+    ),
+  )
+
 const EndpointSessionInboxList = (raw: RawClient["server.session"]) => (input: SessionInboxListInput) =>
   preserveEffect<SessionInboxListOutput>()(
     raw["session.inbox.list"]({ params: { sessionID: input["sessionID"] } }).pipe(
@@ -839,6 +849,7 @@ const adaptGroupSession = (raw: RawClient["server.session"]) => ({
   },
   context: EndpointSessionContext(raw),
   diff: EndpointSessionDiff(raw),
+  suggestions: EndpointSessionSuggestions(raw),
   inbox: {
     list: EndpointSessionInboxList(raw),
     cancel: EndpointSessionInboxCancel(raw),

@@ -46,6 +46,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { Money } from "@opencode/schema/money"
+import { SessionSuggestionsEvent } from "@opencode/schema/session-suggestions-event"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
@@ -8281,5 +8282,64 @@ describe("SessionRunnerLLM", () => {
     expect(defect).toBeInstanceOf(Error)
     if (!(defect instanceof Error)) return
     expect(defect.message).toBe("Tool input delta before start: call-1")
+  })
+})
+
+const prepareSuggestions = Effect.gen(function* () {
+  const agents = yield* Agent.Service
+  yield* agents.transform((editor) =>
+    editor.update(Agent.ID.make("suggest"), (agent) => {
+      agent.mode = "primary"
+      agent.hidden = true
+      agent.system = "Predict the user's next message."
+    }),
+  )
+})
+
+const watchSuggestions = Effect.fnUntraced(function* (sessionID: Session.ID, count: number) {
+  const bus = yield* Bus.Service
+  return yield* bus.subscribe(SessionSuggestionsEvent.Suggestions).pipe(
+    Stream.filter((event) => event.data.sessionID === sessionID),
+    Stream.map((event) => event.data),
+    Stream.take(count),
+    Stream.runCollect,
+    Effect.forkScoped({ startImmediately: true }),
+  )
+})
+
+describe("SessionRunnerLLM suggested replies", () => {
+  scenario("suggests replies after a completed turn and clears them when the next prompt starts", function* (s) {
+    yield* prepareSuggestions
+    const suggested = yield* watchSuggestions(sessionID, 1)
+    yield* s.admit("What's next in my workout?")
+    yield* s.llm.push(
+      TestLLM.text("Next: 3x12 face pulls at 40 lb.", "text-response"),
+      TestLLM.text("Did a set of face pulls, 12 reps\nCan I swap them for pull-aparts?", "text-suggest"),
+      TestLLM.text("Logged.", "text-second"),
+    )
+    yield* s.resume
+    // Generation runs in the background after the turn settles.
+    const [first] = Array.from(yield* Fiber.join(suggested).pipe(Effect.timeout("5 seconds")))
+    expect(first).toMatchObject({
+      sessionID,
+      suggestions: ["Did a set of face pulls, 12 reps", "Can I swap them for pull-aparts?"],
+    })
+    expect(first?.messageID).toBeDefined()
+    expect(s.requests[1]?.system.map((part) => part.text)).toEqual(["Predict the user's next message."])
+    expect(JSON.stringify(s.requests[1]?.messages)).toContain("Next: 3x12 face pulls at 40 lb.")
+    const cleared = yield* watchSuggestions(sessionID, 1)
+    yield* s.admit("Did a set of face pulls, 12 reps")
+    yield* s.resume
+    const [next] = Array.from(yield* Fiber.join(cleared).pipe(Effect.timeout("5 seconds")))
+    expect(next).toEqual({ sessionID, suggestions: [] })
+  })
+
+  scenario("does not suggest replies after a failed turn", function* (s) {
+    yield* prepareSuggestions
+    yield* s.admit("What's next?")
+    yield* s.llm.push(Stream.fail(invalidRequest()))
+    yield* s.resume.pipe(Effect.exit)
+    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    expect(s.requests).toHaveLength(1)
   })
 })

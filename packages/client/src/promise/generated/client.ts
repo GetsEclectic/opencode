@@ -57,6 +57,8 @@ import type {
   SessionContextOutput,
   SessionDiffInput,
   SessionDiffOutput,
+  SessionSuggestionsInput,
+  SessionSuggestionsOutput,
   SessionInboxListInput,
   SessionInboxListOutput,
   SessionInboxCancelInput,
@@ -949,6 +951,17 @@ export function make(options: ClientOptions) {
             query: { from: input["from"], to: input["to"], context: input["context"] },
             successStatus: 200,
             declaredStatuses: [400, 401, 404, 500],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      suggestions: (input: SessionSuggestionsInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionSuggestionsOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/suggestions`,
+            successStatus: 200,
+            declaredStatuses: [400, 401, 404],
             empty: false,
           },
           requestOptions,

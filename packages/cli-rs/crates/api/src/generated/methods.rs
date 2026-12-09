@@ -51,6 +51,7 @@ impl Client {
     endpoint!(" `POST /api/session/:sessionID/revert/commit` (`revert.commit`)", session_revert_commit, session_revert_commit_call, empty, (), input: SessionRevertCommitInput);
     endpoint!(" `GET /api/session/:sessionID/context` (`context`)", session_context, session_context_call, data, SessionContextOutput, input: SessionContextInput);
     endpoint!(" `GET /api/session/:sessionID/diff` (`diff`)", session_diff, session_diff_call, data, SessionDiffOutput, input: SessionDiffInput);
+    endpoint!(" `GET /api/session/:sessionID/suggestions` (`suggestions`)", session_suggestions, session_suggestions_call, data, SessionSuggestionsOutput, input: SessionSuggestionsInput);
     endpoint!(" `GET /api/session/:sessionID/inbox` (`inbox.list`)", session_inbox_list, session_inbox_list_call, data, SessionInboxListOutput, input: SessionInboxListInput);
     endpoint!(" `DELETE /api/session/:sessionID/inbox/:inboxID` (`inbox.cancel`)", session_inbox_cancel, session_inbox_cancel_call, empty, (), input: SessionInboxCancelInput);
     endpoint!(" `PATCH /api/session/:sessionID/inbox/:inboxID` (`inbox.update`)", session_inbox_update, session_inbox_update_call, empty, (), input: SessionInboxUpdateInput);

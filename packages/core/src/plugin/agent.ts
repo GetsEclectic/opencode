@@ -37,6 +37,19 @@ Examples:
 "Investigate https://github.com/acme/app/issues/412, don't make edits" -> Issue #412
 "hey" -> Greeting`
 
+const PROMPT_SUGGEST = `You predict what the user will type next in a chat with an AI assistant, so they can send it with one tap instead of typing it.
+
+You will receive the recent conversation, ending with the assistant's latest message. Reply with up to three different messages the user is most likely to send next, one per line, and nothing else: no numbering, no quotes, no explanations.
+
+Write each one as the user would type it: first person, in the user's own voice and language, under 60 characters. Make them concrete and specific to the conversation, using the exact names, numbers and details from it. If the assistant asked a question, answer it. If it gave the user a next step, report doing it, with plausible specifics. If it proposed something, accept it or ask for a change.
+
+Make the three clearly different: one that continues the plan, one alternative or correction, and one follow-up question. Never write generic filler such as "Thanks!", "Ok", "Sounds good" or "Tell me more". If nothing specific fits, reply with nothing.
+
+Example: the assistant says "Nice work. Next: 3x12 face pulls at 40 lb." -> 
+Did a set of face pulls, 12 reps at 40 lb
+Face pulls done, only got 10 on the last set
+Can I swap face pulls for band pull-aparts?`
+
 const PROMPT_SUMMARY = `Summarize what was done in this conversation. Write like a pull request description.
 
 Rules:
@@ -104,6 +117,14 @@ export const Plugin = define({
         item.mode = "primary"
         item.hidden = true
         item.system = PROMPT_TITLE
+        item.permissions.push({ action: "*", resource: "*", effect: "deny" })
+      })
+
+      editor.update(Agent.ID.make("suggest"), (item) => {
+        item.name = Agent.Name.make("Suggest")
+        item.mode = "primary"
+        item.hidden = true
+        item.system = PROMPT_SUGGEST
         item.permissions.push({ action: "*", resource: "*", effect: "deny" })
       })
 

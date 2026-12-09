@@ -2,6 +2,7 @@ import { Instance } from "@opencode/core/instance/service"
 import { Session } from "@opencode/core/session"
 import { SessionStats } from "@opencode/core/session/stats"
 import { SessionTitle } from "@opencode/core/session/title"
+import { SessionSuggest } from "@opencode/core/session/suggest"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { Form } from "@opencode/core/form"
@@ -40,6 +41,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
     const transfer = yield* SessionTransfer.Service
     const instructions = yield* InstructionEntry.Service
     const instances = yield* Instance.Service
+    const suggestions = yield* SessionSuggest.Cache
     const requireSession = (sessionID: Session.ID) =>
       session.get(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
     const requireOwnedForm = Effect.fnUntraced(function* (sessionID: Form.Info["sessionID"], formID: Form.ID) {
@@ -542,6 +544,19 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               Effect.catchTag("Snapshot.Error", failedSnapshot("diff session turn", ctx.params.sessionID)),
               locationErrors,
             ),
+          }
+        }),
+      )
+      .handle(
+        "session.suggestions",
+        Effect.fnUntraced(function* (ctx) {
+          yield* requireSession(ctx.params.sessionID)
+          const current = yield* suggestions.get(ctx.params.sessionID)
+          return {
+            data: {
+              ...(current.messageID ? { messageID: current.messageID } : {}),
+              suggestions: [...current.suggestions],
+            },
           }
         }),
       )

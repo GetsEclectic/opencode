@@ -25,6 +25,7 @@ import { Session } from "@opencode/core/session"
 import { Instance } from "@opencode/core/instance/service"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
+import { SessionSuggest } from "@opencode/core/session/suggest"
 import { ShellSelect } from "@opencode/core/shell/select"
 import { Shell } from "@opencode/core/shell"
 import { Job } from "@opencode/core/job"
@@ -99,6 +100,8 @@ const applicationServiceNodes = [
   Instance.node,
   SessionTransfer.node,
   InstructionEntry.node,
+  // Read by the suggested replies route; location runners fill it.
+  SessionSuggest.cacheNode,
   SdkPlugins.node,
   PluginUpdate.node,
   PermissionSaved.node,

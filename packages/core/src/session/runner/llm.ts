@@ -26,6 +26,7 @@ import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
 import { SessionMessageTable } from "../sql.js"
+import { SessionSuggest } from "../suggest.js"
 import { SessionTitle } from "../title.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
@@ -63,6 +64,7 @@ const layer = Layer.effect(
     const hooks = yield* PluginHooks.Service
     const jobs = yield* Job.Service
     const title = yield* SessionTitle.Service
+    const suggest = yield* SessionSuggest.Service
     const steps = yield* SessionStep.make
     const cwd = yield* SessionCwd.make
     const pty = yield* PersistentPty.Service
@@ -201,7 +203,12 @@ const layer = Layer.effect(
                     ),
                   ),
                 )
-                if (!(yield* SessionInbox.has(db, sessionID, "input"))) return DrainResult.Complete()
+                if (!(yield* SessionInbox.has(db, sessionID, "input"))) {
+                  // The turn completed normally and the Session goes idle: predict the user's next message in the
+                  // background so it never delays settlement.
+                  yield* suggest.start(sessionID)
+                  return DrainResult.Complete()
+                }
                 continue
               }
               const ready = yield* restore(
@@ -218,6 +225,8 @@ const layer = Layer.effect(
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
                       onlyIfMissing: true,
                     })
+                  // New input starts a turn; replies suggested after the previous one no longer apply.
+                  if (promoted > 0) yield* suggest.clear(sessionID)
                   if (promoted > 0) step = 1
                   return { _tag: "Ready" as const, context: yield* context.load(selected) }
                 }),
@@ -510,6 +519,7 @@ export const node = makeLocationNode({
     PluginHooks.node,
     Job.node,
     SessionTitle.node,
+    SessionSuggest.node,
     ThinkingSignature.node,
     Snapshot.node,
     PersistentPty.node,

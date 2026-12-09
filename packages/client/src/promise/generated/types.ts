@@ -1859,7 +1859,12 @@ export type SessionUsageRecorded = {
   type: "session.usage.recorded"
   durable: { aggregateID: string; seq: EventSeq; version: 1 }
   location?: LocationRef
-  data: { sessionID: SessionID; source: "title" | "compaction" | "generate"; cost: MoneyUSD; tokens: TokenUsageInfo }
+  data: {
+    sessionID: SessionID
+    source: "title" | "compaction" | "generate" | "suggest"
+    cost: MoneyUSD
+    tokens: TokenUsageInfo
+  }
 }
 
 export type LocationShutdown = {
@@ -2212,6 +2217,15 @@ export type SessionIdle = {
   type: "session.idle"
   location?: LocationRef
   data: { sessionID: SessionID }
+}
+
+export type SessionSuggestionsUpdated = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.suggestions"
+  location?: LocationRef
+  data: { sessionID: SessionID; messageID?: SessionMessageID; suggestions: Array<string> }
 }
 
 export type TuiPromptAppend = {
@@ -2880,6 +2894,7 @@ export type ConfigEntry =
           video_generate?:
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string } }
+          suggestions?: boolean
           part_rows?: boolean
           image_generate?:
             | boolean
@@ -3295,6 +3310,7 @@ export type V2Event =
   | ArtifactUpdated
   | SessionStatusUpdated
   | SessionIdle
+  | SessionSuggestionsUpdated
   | TuiPromptAppend
   | TuiCommandExecute
   | TuiToastShow
@@ -3908,6 +3924,12 @@ export type SessionDiffInput = {
 }
 
 export type SessionDiffOutput = { data: Array<FileDiffInfo> }["data"]
+
+export type SessionSuggestionsInput = { readonly sessionID: string }
+
+export type SessionSuggestionsOutput = {
+  data: { messageID?: SessionMessageID | undefined; suggestions: Array<string> }
+}["data"]
 
 export type SessionInboxListInput = { readonly sessionID: string }
 
@@ -4868,6 +4890,7 @@ export type EventSubscribeInput = {
         | "artifact.updated"
         | "session.status"
         | "session.idle"
+        | "session.suggestions"
         | "tui.prompt.append"
         | "tui.command.execute"
         | "tui.toast.show"

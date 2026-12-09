@@ -3365,6 +3365,95 @@
         "summary": "Diff session turns"
       }
     },
+    "/api/session/{sessionID}/suggestions": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.suggestions",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "messageID": {
+                          "anyOf": [
+                            {
+                              "$ref": "#/components/schemas/Session.Message.ID"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "The assistant message the suggestions follow."
+                        },
+                        "suggestions": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": ["suggestions"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Up to three predicted next user messages for a root session, generated after its last assistant turn completed. Empty while none are available, after a new prompt starts a turn, or when experimental.suggestions is false. The session.suggestions event streams the same updates.",
+        "summary": "Get suggested replies"
+      }
+    },
     "/api/session/{sessionID}/inbox": {
       "get": {
         "tags": ["session"],
@@ -10666,6 +10755,7 @@
                     "artifact.updated",
                     "session.status",
                     "session.idle",
+                    "session.suggestions",
                     "tui.prompt.append",
                     "tui.command.execute",
                     "tui.toast.show",
@@ -10780,6 +10870,7 @@
                           "artifact.updated",
                           "session.status",
                           "session.idle",
+                          "session.suggestions",
                           "tui.prompt.append",
                           "tui.command.execute",
                           "tui.toast.show",
@@ -20956,6 +21047,9 @@
                   }
                 ]
               },
+              "suggestions": {
+                "type": "boolean"
+              },
               "part_rows": {
                 "type": "boolean"
               },
@@ -29569,6 +29663,48 @@
         "required": ["id", "created", "type", "data"],
         "additionalProperties": false
       },
+      "SessionSuggestionsUpdated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.suggestions"]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "messageID": {
+                "$ref": "#/components/schemas/Session.Message.ID"
+              },
+              "suggestions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": ["sessionID", "suggestions"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "created", "type", "data"],
+        "additionalProperties": false
+      },
       "SessionTransfer.Data": {
         "type": "object",
         "properties": {
@@ -30490,6 +30626,9 @@
           },
           {
             "$ref": "#/components/schemas/session.idle"
+          },
+          {
+            "$ref": "#/components/schemas/SessionSuggestionsUpdated"
           },
           {
             "$ref": "#/components/schemas/tui.prompt.append"
@@ -35452,7 +35591,7 @@
               },
               "source": {
                 "type": "string",
-                "enum": ["title", "compaction", "generate"]
+                "enum": ["title", "compaction", "generate", "suggest"]
               },
               "cost": {
                 "$ref": "#/components/schemas/Money.USD"

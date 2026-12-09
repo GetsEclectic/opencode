@@ -2183,6 +2183,19 @@ pub struct SessionDiffInput {
 /// Output of `Client::session_diff`.
 pub type SessionDiffOutput = Vec<FileDiffInfo>;
 
+/// Input of `Client::session_suggestions`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionSuggestionsInput {
+    pub session_id: SessionID,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionSuggestionsOutput {
+    #[serde(rename = "messageID", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<SessionMessageID>,
+    pub suggestions: Vec<String>,
+}
+
 /// Input of `Client::session_inbox_list`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionInboxListInput {
@@ -4428,6 +4441,7 @@ SessionUsageRecordedDataSource {
     Title => "title",
     Compaction => "compaction",
     Generate => "generate",
+    Suggest => "suggest",
 }
 }
 
@@ -9204,6 +9218,28 @@ pub struct SessionIdle {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionSuggestionsUpdatedData {
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    #[serde(rename = "messageID", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<SessionMessageID>,
+    pub suggestions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionSuggestionsUpdated {
+    pub id: EventID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    pub r#type: tag::SessionSuggestions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationRef>,
+    pub data: SessionSuggestionsUpdatedData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TuiPromptAppendData {
     pub text: String,
 }
@@ -9585,6 +9621,7 @@ pub enum V2Event {
     ArtifactUpdated(ArtifactUpdated),
     SessionStatus(SessionStatusUpdated),
     SessionIdle(SessionIdle),
+    SessionSuggestions(SessionSuggestionsUpdated),
     TuiPromptAppend(TuiPromptAppend),
     TuiCommandExecute(TuiCommandExecute),
     TuiToastShow(TuiToastShow),
@@ -9704,6 +9741,7 @@ impl V2Event {
             Some("artifact.updated") => raw.variant().map(Self::ArtifactUpdated),
             Some("session.status") => raw.variant().map(Self::SessionStatus),
             Some("session.idle") => raw.variant().map(Self::SessionIdle),
+            Some("session.suggestions") => raw.variant().map(Self::SessionSuggestions),
             Some("tui.prompt.append") => raw.variant().map(Self::TuiPromptAppend),
             Some("tui.command.execute") => raw.variant().map(Self::TuiCommandExecute),
             Some("tui.toast.show") => raw.variant().map(Self::TuiToastShow),
@@ -9819,6 +9857,7 @@ impl V2Event {
             Self::ArtifactUpdated(value) => value.r#type.as_str(),
             Self::SessionStatus(value) => value.r#type.as_str(),
             Self::SessionIdle(value) => value.r#type.as_str(),
+            Self::SessionSuggestions(value) => value.r#type.as_str(),
             Self::TuiPromptAppend(value) => value.r#type.as_str(),
             Self::TuiCommandExecute(value) => value.r#type.as_str(),
             Self::TuiToastShow(value) => value.r#type.as_str(),
@@ -9932,6 +9971,7 @@ impl V2Event {
             Self::ArtifactUpdated(value) => value.id.as_str(),
             Self::SessionStatus(value) => value.id.as_str(),
             Self::SessionIdle(value) => value.id.as_str(),
+            Self::SessionSuggestions(value) => value.id.as_str(),
             Self::TuiPromptAppend(value) => value.id.as_str(),
             Self::TuiCommandExecute(value) => value.id.as_str(),
             Self::TuiToastShow(value) => value.id.as_str(),
@@ -10045,6 +10085,7 @@ impl V2Event {
             Self::ArtifactUpdated(value) => Some(value.created),
             Self::SessionStatus(value) => Some(value.created),
             Self::SessionIdle(value) => Some(value.created),
+            Self::SessionSuggestions(value) => Some(value.created),
             Self::TuiPromptAppend(value) => Some(value.created),
             Self::TuiCommandExecute(value) => Some(value.created),
             Self::TuiToastShow(value) => Some(value.created),
@@ -10157,6 +10198,7 @@ impl V2Event {
             Self::ArtifactUpdated(value) => value.metadata.as_ref(),
             Self::SessionStatus(value) => value.metadata.as_ref(),
             Self::SessionIdle(value) => value.metadata.as_ref(),
+            Self::SessionSuggestions(value) => value.metadata.as_ref(),
             Self::TuiPromptAppend(value) => value.metadata.as_ref(),
             Self::TuiCommandExecute(value) => value.metadata.as_ref(),
             Self::TuiToastShow(value) => value.metadata.as_ref(),
@@ -10270,6 +10312,7 @@ impl V2Event {
             | Self::ArtifactUpdated(_)
             | Self::SessionStatus(_)
             | Self::SessionIdle(_)
+            | Self::SessionSuggestions(_)
             | Self::TuiPromptAppend(_)
             | Self::TuiCommandExecute(_)
             | Self::TuiToastShow(_)
@@ -10383,6 +10426,7 @@ impl V2Event {
             | Self::ArtifactUpdated(_)
             | Self::SessionStatus(_)
             | Self::SessionIdle(_)
+            | Self::SessionSuggestions(_)
             | Self::TuiPromptAppend(_)
             | Self::TuiCommandExecute(_)
             | Self::TuiToastShow(_)
@@ -10496,6 +10540,7 @@ impl V2Event {
             | Self::ArtifactUpdated(_)
             | Self::SessionStatus(_)
             | Self::SessionIdle(_)
+            | Self::SessionSuggestions(_)
             | Self::TuiPromptAppend(_)
             | Self::TuiCommandExecute(_)
             | Self::TuiToastShow(_)
@@ -10611,6 +10656,7 @@ pub enum EventKind {
     ArtifactUpdated,
     SessionStatus,
     SessionIdle,
+    SessionSuggestions,
     TuiPromptAppend,
     TuiCommandExecute,
     TuiToastShow,
@@ -10631,7 +10677,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// How many kinds there are, `Unknown` included.
-    pub const COUNT: usize = 107;
+    pub const COUNT: usize = 108;
 
     /// The kind an event whose `type` is `tag` decodes to.
     pub fn from_tag(tag: &str) -> Self {
@@ -10727,6 +10773,7 @@ impl EventKind {
             "artifact.updated" => Self::ArtifactUpdated,
             "session.status" => Self::SessionStatus,
             "session.idle" => Self::SessionIdle,
+            "session.suggestions" => Self::SessionSuggestions,
             "tui.prompt.append" => Self::TuiPromptAppend,
             "tui.command.execute" => Self::TuiCommandExecute,
             "tui.toast.show" => Self::TuiToastShow,
@@ -10847,6 +10894,7 @@ impl V2Event {
             Self::ArtifactUpdated(_) => EventKind::ArtifactUpdated,
             Self::SessionStatus(_) => EventKind::SessionStatus,
             Self::SessionIdle(_) => EventKind::SessionIdle,
+            Self::SessionSuggestions(_) => EventKind::SessionSuggestions,
             Self::TuiPromptAppend(_) => EventKind::TuiPromptAppend,
             Self::TuiCommandExecute(_) => EventKind::TuiCommandExecute,
             Self::TuiToastShow(_) => EventKind::TuiToastShow,
@@ -13870,6 +13918,8 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_generate: Option<ConfigEntryDocumentInfoExperimentalVideoGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_rows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_generate: Option<ConfigEntryDocumentInfoExperimentalVideoGenerate>,
@@ -14882,22 +14932,22 @@ pub mod tag {
         SessionSkillActivated = "session.skill.activated", SessionStatus = "session.status",
         SessionStepEnded = "session.step.ended", SessionStepFailed = "session.step.failed",
         SessionStepFirstToken = "session.step.first-token", SessionStepStarted = "session.step.started",
-        SessionStepStreamed = "session.step.streamed", SessionSynthetic = "session.synthetic",
-        SessionTextDelta = "session.text.delta", SessionTextEnded = "session.text.ended",
-        SessionTextStarted = "session.text.started", SessionToolCalled = "session.tool.called",
-        SessionToolDurable = "session.tool.durable", SessionToolFailed = "session.tool.failed",
-        SessionToolInputDelta = "session.tool.input.delta", SessionToolInputEnded = "session.tool.input.ended",
-        SessionToolInputStarted = "session.tool.input.started", SessionToolProgress = "session.tool.progress",
-        SessionToolSuccess = "session.tool.success", SessionUnarchived = "session.unarchived",
-        SessionUsageRecorded = "session.usage.recorded", SessionUsageUpdated = "session.usage.updated",
-        SessionViewed = "session.viewed", Shell = "shell", ShellCreated = "shell.created",
-        ShellDeleted = "shell.deleted", ShellExited = "shell.exited", Skill = "skill", SkillUpdated = "skill.updated",
-        Snapshot = "snapshot", Streaming = "streaming", String = "string", Subagent = "subagent", Summary = "summary",
-        Synthetic = "synthetic", System = "system", Text = "text", Through = "through", Tool = "tool",
-        TuiCommandExecute = "tui.command.execute", TuiPromptAppend = "tui.prompt.append",
-        TuiSessionSelect = "tui.session.select", TuiToastShow = "tui.toast.show", Unpaired = "unpaired", Uri = "uri",
-        Url = "url", User = "user", VcsBranchUpdated = "vcs.branch.updated", Video = "video", Webrtc = "webrtc",
-        WebsearchUpdated = "websearch.updated", Websocket = "websocket", WorktreeResolved = "worktree.resolved",
-        WorktreeUpdated = "worktree.updated",
+        SessionStepStreamed = "session.step.streamed", SessionSuggestions = "session.suggestions",
+        SessionSynthetic = "session.synthetic", SessionTextDelta = "session.text.delta",
+        SessionTextEnded = "session.text.ended", SessionTextStarted = "session.text.started",
+        SessionToolCalled = "session.tool.called", SessionToolDurable = "session.tool.durable",
+        SessionToolFailed = "session.tool.failed", SessionToolInputDelta = "session.tool.input.delta",
+        SessionToolInputEnded = "session.tool.input.ended", SessionToolInputStarted = "session.tool.input.started",
+        SessionToolProgress = "session.tool.progress", SessionToolSuccess = "session.tool.success",
+        SessionUnarchived = "session.unarchived", SessionUsageRecorded = "session.usage.recorded",
+        SessionUsageUpdated = "session.usage.updated", SessionViewed = "session.viewed", Shell = "shell",
+        ShellCreated = "shell.created", ShellDeleted = "shell.deleted", ShellExited = "shell.exited", Skill = "skill",
+        SkillUpdated = "skill.updated", Snapshot = "snapshot", Streaming = "streaming", String = "string",
+        Subagent = "subagent", Summary = "summary", Synthetic = "synthetic", System = "system", Text = "text",
+        Through = "through", Tool = "tool", TuiCommandExecute = "tui.command.execute",
+        TuiPromptAppend = "tui.prompt.append", TuiSessionSelect = "tui.session.select", TuiToastShow = "tui.toast.show",
+        Unpaired = "unpaired", Uri = "uri", Url = "url", User = "user", VcsBranchUpdated = "vcs.branch.updated",
+        Video = "video", Webrtc = "webrtc", WebsearchUpdated = "websearch.updated", Websocket = "websocket",
+        WorktreeResolved = "worktree.resolved", WorktreeUpdated = "worktree.updated",
     }
 }

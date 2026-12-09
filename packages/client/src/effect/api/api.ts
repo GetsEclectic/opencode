@@ -301,6 +301,15 @@ export type SessionDiffInput = {
 export type SessionDiffOutput = ReadonlyArray<FileDiff.Info>
 export type SessionDiffOperation<E = never> = (input: SessionDiffInput) => Effect.Effect<SessionDiffOutput, E>
 
+export type SessionSuggestionsInput = { readonly sessionID: Session.ID }
+export type SessionSuggestionsOutput = {
+  readonly messageID?: SessionMessage.ID | undefined
+  readonly suggestions: ReadonlyArray<string>
+}
+export type SessionSuggestionsOperation<E = never> = (
+  input: SessionSuggestionsInput,
+) => Effect.Effect<SessionSuggestionsOutput, E>
+
 export type SessionInboxListInput = { readonly sessionID: Session.ID }
 export type SessionInboxListOutput = ReadonlyArray<SessionInbox.Info>
 export type SessionInboxListOperation<E = never> = (
@@ -434,6 +443,7 @@ export interface SessionApi<E = never> {
   }
   readonly context: SessionContextOperation<E>
   readonly diff: SessionDiffOperation<E>
+  readonly suggestions: SessionSuggestionsOperation<E>
   readonly inbox: {
     readonly list: SessionInboxListOperation<E>
     readonly cancel: SessionInboxCancelOperation<E>
@@ -1427,7 +1437,7 @@ export type ExperimentalSessionLogOutput =
             | undefined
           readonly data: {
             readonly sessionID: Session.ID
-            readonly source: "title" | "compaction" | "generate"
+            readonly source: "title" | "compaction" | "generate" | "suggest"
             readonly cost: Money.USD
             readonly tokens: {
               readonly input: number
@@ -2205,6 +2215,7 @@ export type EventSubscribeInput = {
         | "artifact.updated"
         | "session.status"
         | "session.idle"
+        | "session.suggestions"
         | "tui.prompt.append"
         | "tui.command.execute"
         | "tui.toast.show"

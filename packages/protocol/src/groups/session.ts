@@ -611,6 +611,27 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
       ),
     )
     .add(
+      HttpApiEndpoint.get("session.suggestions", "/api/session/:sessionID/suggestions", {
+        params: { sessionID: Session.ID },
+        success: Schema.Struct({
+          data: Schema.Struct({
+            messageID: Schema.optional(SessionMessage.ID).annotate({
+              description: "The assistant message the suggestions follow.",
+            }),
+            suggestions: Schema.Array(Schema.String),
+          }),
+        }),
+        error: [SessionNotFoundError],
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "session.suggestions",
+          summary: "Get suggested replies",
+          description:
+            "Up to three predicted next user messages for a root session, generated after its last assistant turn completed. Empty while none are available, after a new prompt starts a turn, or when experimental.suggestions is false. The session.suggestions event streams the same updates.",
+        }),
+      ),
+    )
+    .add(
       HttpApiEndpoint.get("session.inbox.list", "/api/session/:sessionID/inbox", {
         params: { sessionID: Session.ID },
         success: Schema.Struct({ data: Schema.Array(PublicInboxInfo) }),

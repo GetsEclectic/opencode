@@ -393,6 +393,13 @@ pub fn session_diff(input: &SessionDiffInput) -> Call<SessionDiffOutput> {
     call
 }
 
+/// `GET /api/session/:sessionID/suggestions` (`suggestions`)
+pub fn session_suggestions(input: &SessionSuggestionsInput) -> Call<SessionSuggestionsOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404]);
+    call.path = format!("/api/session/{}/suggestions", call.param(&input.session_id));
+    call
+}
+
 /// `GET /api/session/:sessionID/inbox` (`inbox.list`)
 pub fn session_inbox_list(input: &SessionInboxListInput) -> Call<SessionInboxListOutput> {
     let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404]);
@@ -2603,6 +2610,9 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 context: field(input, "context")?,
             })
             .cast())
+        })()),
+        "session.suggestions" => Some((|| {
+            Ok(session_suggestions(&SessionSuggestionsInput { session_id: field(input, "sessionID")? }).cast())
         })()),
         "session.inbox.list" => {
             Some((|| Ok(session_inbox_list(&SessionInboxListInput { session_id: field(input, "sessionID")? }).cast()))())

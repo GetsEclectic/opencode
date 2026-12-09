@@ -39,6 +39,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
       description:
         "Settings for the generate_video tool, which is offered while a connected provider has a video model.",
     }),
+  suggestions: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "After each completed assistant turn in a root session, predict up to three short next user messages and offer them as one-tap replies (the session.suggestions event and GET /api/session/:sessionID/suggestions). Uses the suggest agent's model, else the provider's small model. Defaults to true; set false to turn it off.",
+  }),
   part_rows: Schema.Boolean.pipe(optional).annotate({
     description:
       "Write each assistant part as its own session_part row instead of rewriting the whole message on every event. Defaults to true; set false to fall back to whole-message writes.",
