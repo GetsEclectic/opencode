@@ -19,6 +19,8 @@ export const Window = Schema.Struct({
   detailText: optional(Schema.String),
   /** Epoch milliseconds when this window resets. */
   resetsAt: optional(Schema.Number),
+  /** Length of the window in milliseconds; with `resetsAt` it tells clients how far into the window we are. */
+  periodMs: optional(Schema.Number),
   /** True when the window is currently exhausted or rate-limited. */
   limited: Schema.Boolean,
 }).annotate({ identifier: "Quota.Window" })

@@ -14,6 +14,7 @@ import {
   QUOTA_LOAD_TIMEOUT_MS,
   selectQuotaView,
   transitionQuota,
+  windowPace,
   type QuotaEffect,
   type QuotaEvent,
 } from "./machine"
@@ -414,6 +415,15 @@ function WindowRow(props: { window: Quota.Window; nowMs: number }) {
 
   const reached = () => props.window.limited || props.window.usedPercent >= 95
   const warn = () => !reached() && props.window.usedPercent >= 80
+  const pace = createMemo(() => windowPace(props.window, props.nowMs))
+
+  const paceLabel = (deltaPoints: number) => {
+    if (Math.abs(deltaPoints) <= 2) return ctx.t("paceEven")
+
+    if (deltaPoints > 0) return ctx.t("paceOver", { points: deltaPoints })
+
+    return ctx.t("paceUnder", { points: -deltaPoints })
+  }
 
   return (
     <div class="flex flex-col gap-2.5 self-stretch px-4">
@@ -435,7 +445,29 @@ function WindowRow(props: { window: Quota.Window; nowMs: number }) {
           </Show>
         </div>
       </div>
-      <Track fill={props.window.usedPercent / 100} reached={reached()} warn={warn()} />
+      <Track
+        fill={props.window.usedPercent / 100}
+        marker={pace()?.elapsed}
+        markerLabel={ctx.t("paceMarker")}
+        reached={reached()}
+        warn={warn()}
+      />
+      <Show when={pace()}>
+        {(current) => (
+          <div class="-mt-1 flex items-center justify-between gap-3 self-stretch">
+            <Line class="text-v2-text-text-faint tabular-nums">
+              {ctx.t("elapsedPercent", { percent: current().elapsedPercent })}
+            </Line>
+            <Line
+              class={`shrink-0 tabular-nums ${
+                current().deltaPoints >= 10 ? "text-[var(--quota-warn)]" : "text-v2-text-text-muted"
+              }`}
+            >
+              {paceLabel(current().deltaPoints)}
+            </Line>
+          </div>
+        )}
+      </Show>
     </div>
   )
 }
@@ -465,24 +497,37 @@ function Line(props: { class?: string; children: JSX.Element }) {
   )
 }
 
-function Track(props: { fill: number; reached: boolean; warn: boolean }) {
+function Track(props: { fill: number; marker?: number; markerLabel: string; reached: boolean; warn: boolean }) {
   return (
-    <div
-      class="flex h-2 items-center self-stretch overflow-hidden rounded-[2px] bg-v2-background-bg-layer-03"
-      role="progressbar"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={Math.round(Math.max(0, Math.min(1, props.fill)) * 100)}
-    >
+    <div class="relative flex items-center self-stretch">
       <div
-        class="h-2"
-        classList={{
-          "bg-v2-background-bg-inverse": !props.reached && !props.warn,
-          "bg-[var(--quota-warn)]": props.warn,
-          "bg-[var(--quota-reached)]": props.reached,
-        }}
-        style={{ width: `${Math.max(0, Math.min(1, props.fill)) * 100}%` }}
-      />
+        class="flex h-2 flex-1 items-center overflow-hidden rounded-[2px] bg-v2-background-bg-layer-03"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(Math.max(0, Math.min(1, props.fill)) * 100)}
+      >
+        <div
+          class="h-2"
+          classList={{
+            "bg-v2-background-bg-inverse": !props.reached && !props.warn,
+            "bg-[var(--quota-warn)]": props.warn,
+            "bg-[var(--quota-reached)]": props.reached,
+          }}
+          style={{ width: `${Math.max(0, Math.min(1, props.fill)) * 100}%` }}
+        />
+      </div>
+      {/* Where usage would sit if it were spread evenly across the window. */}
+      <Show when={props.marker}>
+        {(marker) => (
+          <div
+            class="pointer-events-none absolute -top-[3px] h-3.5 w-[2px] -translate-x-1/2 rounded-[1px] bg-v2-icon-icon-accent"
+            title={props.markerLabel}
+            aria-hidden="true"
+            style={{ left: `${marker() * 100}%` }}
+          />
+        )}
+      </Show>
     </div>
   )
 }

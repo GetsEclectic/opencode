@@ -453,10 +453,10 @@ function fetchAnthropicOAuthGroup(
             ? { utilization: 0, resets_at: null }
             : undefined
       const windows = [
-        anthropicWindow("5h", "5-hour", fiveHour),
-        anthropicWindow("7d", "Weekly", usage.seven_day),
-        anthropicWindow("7d-opus", "Weekly (Opus)", usage.seven_day_opus),
-        anthropicWindow("7d-sonnet", "Weekly (Sonnet)", usage.seven_day_sonnet),
+        anthropicWindow("5h", "5-hour", FIVE_HOURS_MS, fiveHour),
+        anthropicWindow("7d", "Weekly", WEEK_MS, usage.seven_day),
+        anthropicWindow("7d-opus", "Weekly (Opus)", WEEK_MS, usage.seven_day_opus),
+        anthropicWindow("7d-sonnet", "Weekly (Sonnet)", WEEK_MS, usage.seven_day_sonnet),
       ].filter((item): item is Quota.Window => item !== undefined)
       return {
         id: input.id,
@@ -481,6 +481,7 @@ function fetchAnthropicOAuthGroup(
 function anthropicWindow(
   id: string,
   label: string,
+  periodMs: number,
   bucket: typeof AnthropicBucket.Type | null | undefined,
 ): Quota.Window | undefined {
   if (!bucket || bucket.utilization === null || bucket.utilization === undefined) return undefined
@@ -493,6 +494,7 @@ function anthropicWindow(
     usedPercent: used,
     remainingText: `${left}% left`,
     ...(resetsAt !== undefined ? { resetsAt } : {}),
+    periodMs,
     limited: used >= 100,
   }
 }
@@ -548,8 +550,8 @@ function chatgptWindows(
   if (!limit) return []
   const reached = limit.limit_reached === true
   return [
-    chatgptWindow(prefix ? `${prefix}-primary` : "primary", limit.primary_window, "5-hour", reached, prefix),
-    chatgptWindow(prefix ? `${prefix}-secondary` : "secondary", limit.secondary_window, "Weekly", reached, prefix),
+    chatgptWindow(prefix ? `${prefix}-primary` : "primary", limit.primary_window, "5-hour", FIVE_HOURS_MS, reached, prefix),
+    chatgptWindow(prefix ? `${prefix}-secondary` : "secondary", limit.secondary_window, "Weekly", WEEK_MS, reached, prefix),
   ].filter((item): item is Quota.Window => item !== undefined)
 }
 
@@ -557,6 +559,7 @@ function chatgptWindow(
   id: string,
   win: typeof ChatGPTWindow.Type | null | undefined,
   fallbackLabel: string,
+  fallbackPeriodMs: number,
   parentReached: boolean,
   prefix?: string,
 ): Quota.Window | undefined {
@@ -566,12 +569,14 @@ function chatgptWindow(
   const baseLabel = durationWindowLabel(win.limit_window_seconds, fallbackLabel)
   const label = prefix ? `${prefix} · ${baseLabel}` : baseLabel
   const resetsAt = parseEpochMillis(win.reset_at)
+  const seconds = win.limit_window_seconds
   return {
     id,
     label,
     usedPercent: used,
     remainingText: `${left}% left`,
     ...(resetsAt !== undefined ? { resetsAt } : {}),
+    periodMs: typeof seconds === "number" && seconds > 0 ? seconds * 1000 : fallbackPeriodMs,
     limited: used >= 100 || (parentReached && used >= 99),
   }
 }
@@ -596,6 +601,7 @@ function readAntigravity(providerID: string, name: string, io: IO, executable: s
             usedPercent: used,
             remainingText: `${remaining}% left`,
             ...(resetsAt !== undefined ? { resetsAt } : {}),
+            ...(bucket.window === "5h" ? { periodMs: FIVE_HOURS_MS } : bucket.window === "weekly" ? { periodMs: WEEK_MS } : {}),
             limited: remaining <= 0,
           }
         })
@@ -636,9 +642,9 @@ const readOpenCode = Effect.fn("QuotaPlugin.readOpenCode")(function* (
   if (info.go) {
     const go = info.go
     const rows = [
-      { id: "rolling", label: "5-hour", meter: go.rolling },
-      { id: "weekly", label: "Weekly", meter: go.weekly },
-      { id: "monthly", label: "Monthly", meter: go.monthly },
+      { id: "rolling", label: "5-hour", meter: go.rolling, periodMs: FIVE_HOURS_MS },
+      { id: "weekly", label: "Weekly", meter: go.weekly, periodMs: WEEK_MS },
+      { id: "monthly", label: "Monthly", meter: go.monthly, periodMs: monthBeforeMs(go.monthly.resetsAt) },
     ]
     groups.push({
       id: "go",
@@ -653,6 +659,7 @@ const readOpenCode = Effect.fn("QuotaPlugin.readOpenCode")(function* (
           usedPercent: used,
           remainingText: `${left}% left`,
           resetsAt: row.meter.resetsAt,
+          periodMs: row.periodMs,
           limited: row.meter.limited,
         }
       }),
@@ -753,7 +760,7 @@ function copilotWindow(
     label,
     usedPercent: used,
     remainingText: counts,
-    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(resetsAt !== undefined ? { resetsAt, periodMs: monthBeforeMs(resetsAt) } : {}),
     limited: left <= 0,
   }
 }
@@ -868,6 +875,16 @@ function durationWindowLabel(seconds: number | null | undefined, fallback: strin
   if (hours === 168) return "Weekly"
   if (hours >= 24 && hours % 24 === 0) return `${hours / 24}-day`
   return `${hours}-hour`
+}
+
+const FIVE_HOURS_MS = 5 * 3_600_000
+const WEEK_MS = 7 * 86_400_000
+
+/** Length of the calendar month that ends at `resetsAt`, for allowances that reset monthly. */
+function monthBeforeMs(resetsAt: number) {
+  const start = new Date(resetsAt)
+  start.setUTCMonth(start.getUTCMonth() - 1)
+  return resetsAt - start.getTime()
 }
 
 function clampPercent(value: number) {

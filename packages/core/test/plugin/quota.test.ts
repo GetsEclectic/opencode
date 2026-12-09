@@ -250,6 +250,7 @@ describe("QuotaPlugin", () => {
         label: "Weekly",
         usedPercent: 32,
         remainingText: "68% left",
+        periodMs: 7 * 86_400_000,
       })
 
       const agy = snapshot.providers.find((p) => p.providerID === "antigravity")!
@@ -264,6 +265,7 @@ describe("QuotaPlugin", () => {
         ["5-hour", 9, "91% left"],
         ["Weekly", 31, "69% left"],
       ])
+      expect(openai.groups[0]?.windows.map((w) => w.periodMs)).toEqual([18_000_000, 604_800_000])
 
       const opencode = snapshot.providers.find((p) => p.providerID === "opencode")!
       expect(opencode.groups.map((g) => g.id)).toEqual(["go", "console"])
@@ -274,6 +276,7 @@ describe("QuotaPlugin", () => {
         label: "Premium requests",
         usedPercent: 20,
         remainingText: "240 / 300 left",
+        periodMs: 30 * 86_400_000,
       })
     }),
   )

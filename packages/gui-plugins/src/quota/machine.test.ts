@@ -3,6 +3,7 @@ import type { Quota } from "@opencode/schema/quota"
 import {
   createQuotaState,
   formatResetDuration,
+  windowPace,
   primaryProviderWindow,
   selectQuotaView,
   transitionQuota,
@@ -157,5 +158,22 @@ describe("quota GUI machine", () => {
     expect(formatResetDuration(base + 18 * 60_000, base)).toBe("18m")
     expect(formatResetDuration(base + 195 * 60_000, base)).toBe("3h 15m")
     expect(formatResetDuration(base + (2 * 1440 + 5 * 60) * 60_000, base)).toBe("2d 5h")
+  })
+
+  test("compares usage with how far the window has run", () => {
+    const now = 1_700_000_000_000
+    const week = 7 * 86_400_000
+    const base = { id: "7d", label: "Weekly", limited: false, periodMs: week }
+
+    expect(windowPace({ ...base, usedPercent: 40, resetsAt: now + week * 0.75 }, now)).toEqual({
+      elapsed: 0.25,
+      elapsedPercent: 25,
+      deltaPoints: 15,
+    })
+    expect(windowPace({ ...base, usedPercent: 10, resetsAt: now + week / 2 }, now)?.deltaPoints).toBe(-40)
+    expect(windowPace({ ...base, usedPercent: 10, resetsAt: now - 1000 }, now)?.elapsed).toBe(1)
+    expect(windowPace({ id: "cap", label: "Credit cap", limited: false, usedPercent: 10, resetsAt: now }, now)).toBe(
+      undefined,
+    )
   })
 })

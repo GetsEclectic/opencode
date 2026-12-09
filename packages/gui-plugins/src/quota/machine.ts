@@ -236,6 +236,19 @@ export function primaryProviderWindow(
   return { providerName: entry.name, window: tightest }
 }
 
+/**
+ * Compares usage with how far the window has run, so a 40%-used weekly window that is only 20% elapsed reads as
+ * burning twice as fast as an even spread would. Undefined when the provider does not report the window's length.
+ */
+export function windowPace(window: Quota.Window, nowMs: number) {
+  if (window.resetsAt === undefined || window.periodMs === undefined || window.periodMs <= 0) return undefined
+
+  const elapsed = Math.min(1, Math.max(0, 1 - (window.resetsAt - nowMs) / window.periodMs))
+  const elapsedPercent = Math.round(elapsed * 100)
+
+  return { elapsed, elapsedPercent, deltaPoints: Math.round(window.usedPercent) - elapsedPercent }
+}
+
 export function formatResetDuration(resetsAt: number, nowMs: number): string {
   const diffMinutes = Math.max(1, Math.round((resetsAt - nowMs) / 60_000))
   const days = Math.floor(diffMinutes / 1440)
