@@ -91,11 +91,13 @@ it.live(
                           id: "session-instance",
                           effect: Effect.fnUntraced(function* (ctx) {
                             boots.push(config.id)
-                            yield* ctx.agent.transform((editor) =>
+                            yield* ctx.agent.transform((editor) => {
+                              // Suggested replies would add a background model request after each turn.
+                              editor.remove("suggest")
                               editor.update("build", (agent) => {
                                 agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
-                              }),
-                            )
+                              })
+                            })
                             yield* ctx.session.hook("prompt", (event) =>
                               Effect.sync(() => {
                                 event.prompt.text += ` [${config.tool}]`

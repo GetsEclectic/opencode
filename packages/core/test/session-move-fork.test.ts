@@ -63,6 +63,10 @@ describe("Session move on a fresh fork", () => {
       Effect.gen(function* () {
         const source = yield* tmpdirScoped()
         const destination = yield* tmpdirScoped()
+        // Suggested replies would add a background model request after the turn.
+        yield* Effect.promise(() =>
+          Bun.write(`${source.path}/opencode.json`, JSON.stringify({ experimental: { suggestions: false } })),
+        )
         const sessions = yield* Session.Service
         const llm = yield* TestLLM.Test
         const session = yield* sessions.create({

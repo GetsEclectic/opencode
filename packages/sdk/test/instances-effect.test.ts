@@ -49,7 +49,8 @@ it.live(
         database: { path: path.join(directory.path, "sessions.db") },
         app: { name: "instance-test", version: "1.2.3" },
         events: { persist: true },
-        config: { directory: directory.path, project: false, content: "{}" },
+        // Suggested replies would add a background model request after each turn.
+        config: { directory: directory.path, project: false, content: '{"experimental":{"suggestions":false}}' },
         models: { fetch: false },
         fs: { filewatcher: false },
         instances: {

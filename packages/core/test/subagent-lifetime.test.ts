@@ -75,6 +75,8 @@ describe("subagent observer lifetime", () => {
               JSON.stringify({
                 agents: { reviewer: { mode: "subagent" } },
                 permissions: [{ action: "*", resource: "*", effect: "allow" }],
+                // Suggested replies would add a background model request after each parent turn.
+                experimental: { suggestions: false },
               }),
             ),
           )

@@ -602,6 +602,10 @@ function eventually<A, R>(effect: Effect.Effect<A, unknown, R>, done: (value: A)
 function project() {
   return Effect.gen(function* () {
     const tmp = yield* tmpdirScoped()
+    // Suggested replies would add a background model request after each turn.
+    yield* Effect.promise(() =>
+      Bun.write(`${tmp.path}/opencode.json`, JSON.stringify({ experimental: { suggestions: false } })),
+    )
     const sessions = yield* Session.Service
     return yield* sessions.create({
       location: { directory: AbsolutePath.make(tmp.path) },

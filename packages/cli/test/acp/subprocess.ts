@@ -183,6 +183,8 @@ function verifierConfig(llmUrl: string) {
   }
   return {
     update: "disable",
+    // Suggested replies would add a background model request after each turn.
+    experimental: { suggestions: false },
     model: "test/test-model",
     providers: {
       test: {
