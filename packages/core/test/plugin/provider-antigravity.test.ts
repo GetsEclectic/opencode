@@ -9,6 +9,8 @@ import { AntigravitySession } from "@opencode/core/plugin/provider/antigravity/a
 import { makeToolBridge } from "@opencode/core/plugin/provider/antigravity/index"
 import { AntigravityLanguageModel } from "@opencode/core/plugin/provider/antigravity/language-model/antigravity-language-model"
 import { AntigravityProvider } from "@opencode/core/plugin/provider/antigravity/provider"
+import { AntigravitySessionHooks } from "@opencode/core/plugin/provider/antigravity/session-hooks"
+import { SystemPart } from "@opencode/ai/effect"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { HostedTools } from "@opencode/core/session/runner/hosted-tools"
@@ -1540,6 +1542,122 @@ describe("AntigravitySession", () => {
     }),
   )
 
+  it.effect("appends about 100 KB of instructions whole", () =>
+    Effect.sync(() => {
+      expect(AntigravityLanguageModel.MAX_SYSTEM_APPEND_BYTES).toBe(128_000)
+      const entries = [
+        { key: "core/codemode", text: `CODEMODE_START ${"c".repeat(10_000)} CODEMODE_END` },
+        { key: "core/skill-guidance", text: `SKILLS_START ${"s".repeat(40_000)} SKILLS_END` },
+        { key: "core/instructions", text: `AGENTS_START ${"a".repeat(50_000)} AGENTS_END` },
+      ]
+      const prompt = AntigravityLanguageModel.buildSystemPromptAppend(appendTools, "You review code.", entries) ?? ""
+      for (const entry of entries) expect(prompt).toContain(entry.text)
+      expect(prompt).toContain("You review code.")
+      expect(prompt).not.toContain("[truncated]")
+      expect(prompt.indexOf("CODEMODE_START")).toBeLessThan(prompt.indexOf("SKILLS_START"))
+      expect(prompt.indexOf("SKILLS_START")).toBeLessThan(prompt.indexOf("AGENTS_START"))
+    }),
+  )
+
+  it.effect("trims the skill catalog before the user's instructions, Code Mode or the role", () =>
+    Effect.sync(() => {
+      const entries = [
+        { key: "core/codemode", text: `CODEMODE_START ${"c".repeat(10_000)} CODEMODE_END` },
+        { key: "core/skill-guidance", text: `SKILLS_START ${"s".repeat(90_000)} SKILLS_END` },
+        { key: "core/instructions", text: `AGENTS_START ${"a".repeat(40_000)} AGENTS_END` },
+        { key: "core/cwd-instructions", text: `CWD_START ${"d".repeat(5_000)} CWD_END` },
+      ]
+      const prompt = AntigravityLanguageModel.buildSystemPromptAppend(appendTools, "You review code.", entries) ?? ""
+      expect(utf8(prompt)).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_SYSTEM_APPEND_BYTES)
+      expect(prompt).toContain("<runtime_info>")
+      expect(prompt).toContain("# Agent role (from OpenCode)\nYou review code.")
+      expect(prompt).toContain(entries[0].text)
+      expect(prompt).toContain(entries[2].text)
+      expect(prompt).toContain(entries[3].text)
+      expect(prompt).toContain("SKILLS_START")
+      expect(prompt).not.toContain("SKILLS_END")
+      expect(prompt.indexOf("SKILLS_START")).toBeLessThan(prompt.indexOf("AGENTS_START"))
+    }),
+  )
+
+  it.effect("keeps the head of instructions that alone exceed the budget", () =>
+    Effect.sync(() => {
+      const entries = [
+        { key: "core/skill-guidance", text: `SKILLS_START ${"s".repeat(40_000)}` },
+        { key: "core/instructions", text: `AGENTS_START ${"a".repeat(200_000)} AGENTS_END` },
+      ]
+      const prompt = AntigravityLanguageModel.buildSystemPromptAppend(appendTools, "You review code.", entries) ?? ""
+      expect(utf8(prompt)).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_SYSTEM_APPEND_BYTES)
+      expect(prompt).toContain("<runtime_info>")
+      expect(prompt).toContain("You review code.")
+      expect(prompt).toContain("AGENTS_START")
+      expect(prompt).not.toContain("AGENTS_END")
+      expect(prompt).not.toContain("SKILLS_START")
+    }),
+  )
+
+  it.effect("stays within the budget for multi-byte text", () =>
+    Effect.sync(() => {
+      const prompt =
+        AntigravityLanguageModel.buildSystemPromptAppend(appendTools, "é".repeat(10_000), [
+          { key: "core/instructions", text: "日本".repeat(30_000) },
+          { key: "core/skill-guidance", text: "🙂".repeat(30_000) },
+        ]) ?? ""
+      expect(utf8(prompt)).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_SYSTEM_APPEND_BYTES)
+      expect(prompt).not.toContain("\uFFFD")
+    }),
+  )
+
+  it.effect("still accepts instructions as one string", () =>
+    Effect.promise(async () => {
+      expect(AntigravityLanguageModel.buildSystemPromptAppend([], undefined, "  PLAIN RULES  ")).toBe("PLAIN RULES")
+      const big = `HEAD_MARKER ${"x".repeat(200_000)}`
+      const trimmed = AntigravityLanguageModel.buildSystemPromptAppend([], undefined, big) ?? ""
+      expect(trimmed.startsWith("HEAD_MARKER")).toBe(true)
+      expect(utf8(trimmed)).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_SYSTEM_APPEND_BYTES)
+      expect((await appendFor("STRING RULES"))?.endsWith("STRING RULES")).toBe(true)
+    }),
+  )
+
+  it.effect("reads keyed instructions from provider options", () =>
+    Effect.promise(async () => {
+      const append = await appendFor([
+        { key: "core/codemode", text: "CODEMODE" },
+        { key: "core/instructions", text: "AGENTS" },
+        { key: 7, text: "BAD" },
+      ])
+      expect(append?.endsWith("CODEMODE\n\nAGENTS")).toBe(true)
+      expect(append).not.toContain("BAD")
+    }),
+  )
+
+  it.effect("forwards keyed instructions, except the date and environment Antigravity writes itself", () =>
+    Effect.sync(() => {
+      const entries = AntigravitySessionHooks.collectInstructions([
+        SystemPart.make("OPENCODE-PROMPT"),
+        {
+          ...SystemPart.make("JOINED-INSTRUCTIONS"),
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/skill-guidance", text: "SKILLS" },
+                { key: "core/date", text: "DATE" },
+                { key: "core/environment", text: "ENVIRONMENT" },
+                { key: "core/instructions", text: "AGENTS" },
+              ],
+            },
+          },
+        },
+        SystemPart.make("PLUGIN-PART"),
+      ])
+      expect(entries).toEqual([
+        { key: "core/skill-guidance", text: "SKILLS" },
+        { key: "core/instructions", text: "AGENTS" },
+        { key: "plugin", text: "PLUGIN-PART" },
+      ])
+    }),
+  )
+
   it.effect("serves all OpenCode tools over loopback MCP, maps dotted names, supports images, and revokes tokens", () =>
     Effect.promise(async () => {
       const received: Array<{ sessionID: string; name: string; input: Record<string, unknown> }> = []
@@ -1770,3 +1888,32 @@ describe("AntigravitySession", () => {
     }),
   )
 })
+
+const appendTools: AntigravityACP.OpenCodeTool[] = [
+  { name: "execute", description: "Run Code Mode", inputSchema: { type: "object", properties: {} } },
+]
+
+function utf8(text: string) {
+  return new TextEncoder().encode(text).byteLength
+}
+
+async function appendFor(instructions: unknown) {
+  let seen: AntigravitySession.Request | undefined
+  const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+    run: async (request) => {
+      seen = request
+      return { stopReason: "end_turn", usage: undefined, context: undefined }
+    },
+  })
+  const result = await model.doStream({
+    headers: {
+      [AntigravityLanguageModel.SESSION_HEADER]: "ses_a",
+      [AntigravityLanguageModel.KIND_HEADER]: "primary",
+    },
+    providerOptions: { [Provider.ID.antigravity]: { [AntigravityLanguageModel.INSTRUCTIONS_OPTION]: instructions } },
+    prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  } as Parameters<AntigravityLanguageModel.Model["doStream"]>[0])
+  const reader = result.stream.getReader()
+  while (!(await reader.read()).done) {}
+  return seen?.systemPromptAppend
+}

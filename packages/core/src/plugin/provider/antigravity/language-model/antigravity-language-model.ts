@@ -21,12 +21,28 @@ export const KIND_HEADER = "x-opencode-antigravity-kind"
 export const AGENT_HEADER = "x-opencode-antigravity-agent"
 export const AGENT_OPTION = "antigravityAgent"
 export const INSTRUCTIONS_OPTION = "antigravityInstructions"
-/** Keep appended OpenCode tool/instruction guidance bounded on `session/new`. */
-export const MAX_SYSTEM_APPEND_BYTES = 64_000
+/**
+ * Keep appended OpenCode tool/instruction guidance bounded on `session/new`. Sized to carry a full set of user
+ * instructions plus the skill catalog whole, while staying under `agy acp`'s prompt ceiling.
+ */
+export const MAX_SYSTEM_APPEND_BYTES = 128_000
 /** Stay safely under `agy acp`'s 192,000-byte prompt truncation ceiling. */
 export const MAX_REQUEST_BYTES = 160_000
 /** Cap serialized history tool payloads so large outputs do not crowd out recent turns. */
 export const MAX_TOOL_BYTES = 2_000
+
+/** One OpenCode instruction source, keyed like `experimental.instructions` (`core/instructions`, `api/...`). */
+export interface InstructionEntry {
+  readonly key: string
+  readonly text: string
+}
+
+/** Below this many bytes a lower-priority block is dropped rather than shown as a stub. */
+const MIN_PARTIAL_BYTES = 256
+/** Instruction sources that must survive a lower-priority catalog: the user's own rules and the agent's role. */
+const ESSENTIAL_KEYS = new Set(["core/instructions", "core/cwd-instructions", "core/agent"])
+/** The skill catalog is long and only an index, so it gives way first. */
+const EXPENDABLE_KEYS = new Set(["core/skill-guidance"])
 
 const encoder = new TextEncoder()
 const TOOL_TRUNCATED = "\n...[truncated]"
@@ -76,8 +92,7 @@ export class Model implements LanguageModelV3 {
             }))
         : []
     const role = typeof settings?.[AGENT_OPTION] === "string" ? settings[AGENT_OPTION] : undefined
-    const instructions =
-      typeof settings?.[INSTRUCTIONS_OPTION] === "string" ? settings[INSTRUCTIONS_OPTION] : undefined
+    const instructions = readInstructions(settings?.[INSTRUCTIONS_OPTION])
     const systemPromptAppend = primary ? buildSystemPromptAppend(offered, role, instructions) : undefined
     const request: AntigravitySession.Request = {
       sessionID,
@@ -562,31 +577,90 @@ export function makeRenderer(
   }
 }
 
+/**
+ * The guidance appended to Antigravity's system prompt: OpenCode's runtime note, the agent's role and OpenCode's
+ * instructions, in that order. When it exceeds `MAX_SYSTEM_APPEND_BYTES`, bytes go first to the runtime note, the
+ * role and the user's own instructions, then to other guidance such as Code Mode, and last to the skill catalog. A
+ * block that does not fit keeps its head, so the start of the user's instructions (their AGENTS.md) always survives.
+ */
 export function buildSystemPromptAppend(
   tools: readonly AntigravityACP.OpenCodeTool[],
   role?: string,
-  instructions?: string,
+  instructions?: string | readonly InstructionEntry[],
 ): string | undefined {
-  const blocks: string[] = []
+  const blocks: Array<{ readonly text: string; readonly tier: number }> = []
   if (tools.length > 0) {
     const names = tools.map((tool) => AntigravityACP.shortToolName(tool.name))
-    blocks.push(
-      [
+    blocks.push({
+      tier: 0,
+      text: [
         "<runtime_info>You are running inside OpenCode. Mention this only when asked.</runtime_info>",
         `OpenCode exposes its full toolset on the \`opencode\` MCP server (${names.join(", ")}); they appear as \`mcp_opencode_*\` tools, possibly with a server id segment such as \`mcp_opencode_<id>_execute\`.`,
         "Prefer these OpenCode tools over Antigravity's built-in equivalents whenever one exists (OpenCode `subagent` over `invoke_subagent`, `question` over `ask_question`, `todowrite` over `update_steps`, and `execute` for OpenCode Code Mode tools such as `artifact_create`, `session_send`, `session_search`, `opencode`, `automation`, `machine`, `generate_image`, `generate_video`, etc.) so tool behavior stays consistent across all OpenCode providers.",
       ].join("\n"),
-    )
+    })
   }
   if (role && role.trim().length > 0) {
-    blocks.push(`# Agent role (from OpenCode)\n${role.trim()}`)
+    blocks.push({ tier: 0, text: `# Agent role (from OpenCode)\n${role.trim()}` })
   }
-  if (instructions && instructions.trim().length > 0) {
-    blocks.push(instructions.trim())
+  const entries: readonly InstructionEntry[] =
+    typeof instructions === "string" ? [{ key: "core/instructions", text: instructions }] : (instructions ?? [])
+  for (const entry of entries) {
+    const text = entry.text.trim()
+    if (text.length > 0) blocks.push({ tier: instructionTier(entry.key), text })
   }
   if (blocks.length === 0) return undefined
-  const joined = blocks.join("\n\n")
-  return trimEntry(joined, MAX_SYSTEM_APPEND_BYTES)
+  const joined = blocks.map((block) => block.text).join("\n\n")
+  if (utf8Bytes(joined) <= MAX_SYSTEM_APPEND_BYTES) return joined
+  const separatorBytes = utf8Bytes("\n\n")
+  const fitted = new Map<number, string>()
+  let left = MAX_SYSTEM_APPEND_BYTES
+  for (const tier of [0, 1, 2]) {
+    blocks.forEach((block, index) => {
+      if (block.tier !== tier) return
+      // Every kept block after the first costs a separator; charge it up front so the total never overshoots.
+      const room = left - (fitted.size > 0 ? separatorBytes : 0)
+      if (utf8Bytes(block.text) <= room) {
+        fitted.set(index, block.text)
+        left = room - utf8Bytes(block.text)
+        return
+      }
+      if (room < MIN_PARTIAL_BYTES) return
+      const head = trimHead(block.text, room)
+      fitted.set(index, head)
+      left = room - utf8Bytes(head)
+    })
+  }
+  return [...fitted.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map((item) => item[1])
+    .join("\n\n")
+}
+
+function instructionTier(key: string): number {
+  if (ESSENTIAL_KEYS.has(key) || key.startsWith("api/")) return 0
+  if (EXPENDABLE_KEYS.has(key)) return 2
+  return 1
+}
+
+/** OpenCode's instructions arrive as keyed entries from the session hook, or as one string from older callers. */
+function readInstructions(value: unknown): string | readonly InstructionEntry[] | undefined {
+  if (typeof value === "string") return value
+  if (!Array.isArray(value)) return undefined
+  return value.filter(
+    (entry): entry is InstructionEntry =>
+      typeof entry === "object" &&
+      entry !== null &&
+      typeof entry.key === "string" &&
+      typeof entry.text === "string",
+  )
+}
+
+/** The head of `text` within `maxBytes`, marked as cut, so a block's opening (its most important part) survives. */
+function trimHead(text: string, maxBytes: number): string {
+  const markerBytes = utf8Bytes(ENTRY_TRUNCATED)
+  if (maxBytes <= markerBytes) return sliceHeadBytes(text, maxBytes)
+  return `${sliceHeadBytes(text, maxBytes - markerBytes)}${ENTRY_TRUNCATED}`.trimEnd()
 }
 
 function asSchemaObject(schema: unknown): Record<string, unknown> {

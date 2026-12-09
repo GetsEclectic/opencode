@@ -54,18 +54,16 @@ export const register = Effect.fn("AntigravitySessionHooks.register")(function* 
   )
 })
 
-function collectInstructions(system: ReadonlyArray<SystemPart>): string {
-  const texts: string[] = []
-  for (const part of system.slice(1)) {
+/**
+ * OpenCode's instructions as keyed entries, so the language model can tell the user's own rules from long
+ * catalogs when it has to fit them into Antigravity's system prompt. A plugin's raw system part is keyed `plugin`.
+ */
+export function collectInstructions(system: ReadonlyArray<SystemPart>): AntigravityLanguageModel.InstructionEntry[] {
+  return system.slice(1).flatMap((part) => {
     const metadata = Schema.decodeUnknownOption(InstructionsMetadata)(part.metadata)
-    if (Option.isNone(metadata)) {
-      texts.push(part.text)
-      continue
-    }
-    for (const source of metadata.value.experimental.instructions) {
-      if (SUPPLIED_BY_ANTIGRAVITY.has(source.key)) continue
-      texts.push(source.text)
-    }
-  }
-  return texts.join("\n\n")
+    if (Option.isNone(metadata)) return [{ key: "plugin", text: part.text }]
+    return metadata.value.experimental.instructions
+      .filter((source) => !SUPPLIED_BY_ANTIGRAVITY.has(source.key))
+      .map((source) => ({ key: source.key, text: source.text }))
+  })
 }
