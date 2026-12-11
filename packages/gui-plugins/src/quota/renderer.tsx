@@ -74,7 +74,7 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
       id: "view",
       title: ctx.t("commandTitle"),
       description: ctx.t("commandDescription"),
-      keywords: "quota usage limits rate allowance claude openai codex antigravity copilot opencode",
+      keywords: "quota usage limits rate allowance claude openai codex antigravity copilot opencode gemini google",
       section: "general",
       featured: true,
       slash: { name: "quota" },

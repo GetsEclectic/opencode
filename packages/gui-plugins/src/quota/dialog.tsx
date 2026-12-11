@@ -364,7 +364,7 @@ function GroupCard(props: { group: Quota.Group; nowMs: number }) {
       <Show when={props.group.note}>
         {(note) => (
           <div class="px-4">
-            <p class="m-0 text-[13px] leading-text-base font-[440] tracking-[-0.04px] text-v2-text-text-muted">
+            <p class="m-0 whitespace-pre-line text-[13px] leading-text-base font-[440] tracking-[-0.04px] text-v2-text-text-muted">
               {note()}
             </p>
           </div>

@@ -1,15 +1,28 @@
+import { Agent } from "@opencode/core/agent"
 import { Credential } from "@opencode/core/credential"
+import { CredentialTable } from "@opencode/core/credential/sql"
+import { Database } from "@opencode/core/database/database"
+import { Flag } from "@opencode/core/flag"
 import { Integration } from "@opencode/core/integration"
 import { Plugin } from "@opencode/core/plugin"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginHost } from "@opencode/core/plugin/host"
-import { QuotaPlugin, type IO } from "@opencode/core/plugin/quota"
+import { GoogleAIPlanPlugin } from "@opencode/core/plugin/provider/google-ai-plan"
+import { QuotaPlugin, type GoogleAIPlanUsage, type IO } from "@opencode/core/plugin/quota"
+import { Model } from "@opencode/core/model"
+import { ProjectTable } from "@opencode/core/project/sql"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Session } from "@opencode/core/session"
+import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { Project } from "@opencode/schema/project"
 import { Provider } from "@opencode/core/provider"
 import { Rpc } from "@opencode/core/rpc"
 import { UsageLimits } from "@opencode/core/usage-limits"
 import { Money } from "@opencode/schema/money"
 import { Quota } from "@opencode/schema/quota"
 import { describe, expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { eq } from "drizzle-orm"
+import { Clock, Effect, Layer } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
@@ -395,6 +408,398 @@ describe("QuotaPlugin", () => {
           limited: true,
         },
       ])
+    }),
+  )
+})
+
+const DAY = 86_400_000
+const googleProviderID = Provider.ID.make("google-ai-plan")
+const googleContext = (modelID = "gemini-4-hydrogen") => ({
+  sessionID: Session.ID.make("ses_google_quota"),
+  agent: Agent.ID.make("build"),
+  model: Model.Ref.make({ providerID: googleProviderID, id: Model.ID.make(modelID) }),
+  kind: "primary" as const,
+})
+
+const googleUsage: GoogleAIPlanUsage = {
+  month: {
+    requests: 42,
+    tokens: 1_400_000,
+    models: [
+      { modelID: "gemini-4-neon", requests: 28 },
+      { modelID: "gemini-4-hydrogen", requests: 10 },
+      { modelID: "gemini-3.5-flash-lite", requests: 4 },
+    ],
+  },
+  day: { requests: 12, tokens: 380_000 },
+}
+
+const baseIO: IO = {
+  homedir: () => "/tmp",
+  env: () => ({}),
+  whichAgy: () => undefined,
+  runAgyUsage: async () => "",
+  readClaudeCredential: async () => undefined,
+}
+
+const googleFixture = (options: { readonly io?: Partial<IO>; readonly googlePlugin?: boolean } = {}) =>
+  Effect.gen(function* () {
+    const pluginService = yield* Plugin.Service
+    const rpc = yield* Rpc.Service
+    const credentials = yield* Credential.Service
+    const hooks = yield* PluginHooks.Service
+    const credential = yield* credentials.create({
+      integrationID: Integration.ID.make("google-ai-plan"),
+      label: "Google account",
+      value: Credential.OAuth.make({
+        type: "oauth",
+        methodID: Integration.MethodID.make("google"),
+        access: "tok_google",
+        refresh: "ref_google",
+        expires: Date.now() + 3_600_000,
+        metadata: { email: "ultra@example.com", sub: "sub_google" },
+      }),
+    })
+    const http = HttpClient.make((request) =>
+      Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({}, { status: 404 }))),
+    )
+    // The provider plugin rewrites Google's errors first, as it does in the app (it runs in "pre", quota in "post").
+    if (options.googlePlugin) {
+      const googleHost = yield* PluginHost.make(pluginService, "test.google-ai-plan")
+      yield* GoogleAIPlanPlugin.effect(googleHost).pipe(
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provide(Flag.testLayer([], { app: { channel: "dev" }, overrides: "google_ai_plan" })),
+      )
+    }
+    const setupHost = yield* PluginHost.make(pluginService, "test.providers.google")
+    yield* setupHost.provider.transform((editor) => {
+      if (editor.get(googleProviderID)) return
+      editor.add({
+        info: {
+          id: googleProviderID,
+          name: "Google AI Ultra plan",
+          activation: "auto",
+          package: "@opencode/ai/providers/google/interactions",
+        },
+        models: [],
+      })
+    })
+    const quotaPlugin = QuotaPlugin.make({ ...baseIO, ...options.io })
+    const host = yield* PluginHost.make(pluginService, quotaPlugin.id)
+    yield* quotaPlugin.effect(host).pipe(Effect.provideService(HttpClient.HttpClient, http))
+
+    const respond = (response: Response, modelID?: string) =>
+      hooks.trigger("session", "http.response", {
+        ...googleContext(modelID),
+        request: new Request("https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota"),
+        response,
+      })
+    const entry = Effect.gen(function* () {
+      const snapshot = (yield* rpc.call(Quota.Definition.id, "get", {})) as Quota.Snapshot
+      return snapshot.providers.find((provider) => provider.providerID === "google-ai-plan")!
+    })
+    return { credential, respond, entry }
+  })
+
+describe("QuotaPlugin google-ai-plan", () => {
+  it.effect("shows the account, observed usage and the 7-day reconnect countdown, with no fabricated windows", () =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis
+      const test = yield* googleFixture({
+        io: {
+          readGoogleAIPlanUsage: () => Effect.succeed(googleUsage),
+          // Signed in 1h55m ago, so 6d 22h05m are left.
+          readCredentialCreatedAt: () => Effect.succeed(now - 2 * 3_600_000 + 5 * 60_000),
+        },
+      })
+      const entry = yield* test.entry
+      expect(entry).toEqual({
+        providerID: "google-ai-plan",
+        name: "Google AI Ultra plan",
+        status: "info",
+        groups: [
+          {
+            id: "ultra",
+            title: "ultra@example.com",
+            plan: "Ultra",
+            note: [
+              "30d: 42 req · 1.4M tok (Neon 28 · Hydrogen 10 · Flash-Lite 4) · 24h: 12 req · 380k tok",
+              "No Google usage meter yet · Reconnect in 6d 22h",
+            ].join("\n"),
+            windows: [],
+          },
+        ],
+      })
+    }),
+  )
+
+  it.effect("warns that the sign-in may have expired after 7 days, and says when nothing was used", () =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis
+      const test = yield* googleFixture({
+        io: {
+          readGoogleAIPlanUsage: () =>
+            Effect.succeed({ month: { requests: 0, tokens: 0, models: [] }, day: { requests: 0, tokens: 0 } }),
+          readCredentialCreatedAt: () => Effect.succeed(now - 8 * DAY),
+        },
+      })
+      const entry = yield* test.entry
+      expect(entry.groups[0]?.note).toBe(
+        "No OpenCode usage recorded yet (30d)\nNo Google usage meter yet · Sign-in may have expired - reconnect with Google",
+      )
+      expect(entry.groups[0]?.windows).toEqual([])
+    }),
+  )
+
+  it.effect("counts plan requests from the session database with the fork guard, and reads the sign-in time", () =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis
+      const db = (yield* Database.Service).db
+      const projectID = Project.ID.make("quota-google-project")
+      const rootID = Session.ID.make("ses_quota_google_root")
+      const forkID = Session.ID.make("ses_quota_google_fork")
+      yield* db
+        .insert(ProjectTable)
+        .values([{ id: projectID, worktree: AbsolutePath.make("/quota"), name: "quota", sandboxes: [] }])
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values([
+          { id: rootID, project_id: projectID, slug: "root", directory: "/quota", version: "test" },
+          {
+            id: forkID,
+            project_id: projectID,
+            fork_session_id: rootID,
+            slug: "fork",
+            directory: "/quota",
+            version: "test",
+            time_created: now - 30 * 60_000,
+          },
+        ])
+        .run()
+        .pipe(Effect.orDie)
+      const row = (
+        sessionID: string,
+        seq: number,
+        ago: number,
+        providerID: string,
+        modelID: string,
+        tokens: { input: number; output?: number; reasoning?: number; read?: number; write?: number },
+        type: "assistant" | "user" = "assistant",
+      ) => ({
+        id: `msg_quota_google_${sessionID.slice(-4)}_${seq}`,
+        session_id: sessionID,
+        type,
+        seq,
+        time_created: now - ago,
+        data: {
+          model: { providerID, id: modelID },
+          tokens: {
+            input: tokens.input,
+            output: tokens.output ?? 0,
+            reasoning: tokens.reasoning ?? 0,
+            cache: { read: tokens.read ?? 0, write: tokens.write ?? 0 },
+          },
+        },
+      })
+      yield* db
+        .insert(SessionMessageTable)
+        .values([
+          row(rootID, 1, 3_600_000, "google-ai-plan", "gemini-4-neon", { input: 1000, output: 200, read: 300 }),
+          row(rootID, 2, 2 * DAY, "google-ai-plan", "gemini-4-neon", { input: 1500, output: 400, reasoning: 100 }),
+          row(rootID, 3, 3 * DAY, "google-ai-plan", "gemini-4-hydrogen", { input: 500 }),
+          row(rootID, 4, 5 * 3_600_000, "google-ai-plan", "gemini-3.5-flash-lite", { input: 10 }),
+          row(rootID, 5, 6 * 3_600_000, "google-ai-plan", "gemini-flash-lite-latest", { input: 5, write: 5 }),
+          // Outside 30 days, another provider, and a user message: none count.
+          row(rootID, 6, 40 * DAY, "google-ai-plan", "gemini-4-neon", { input: 9_999 }),
+          row(rootID, 7, 3_600_000, "anthropic", "claude-opus", { input: 9_999 }),
+          row(rootID, 8, 3_600_000, "google-ai-plan", "gemini-4-neon", { input: 9_999 }, "user"),
+          // The fork's copy of history from before the fork is the root's usage, not new usage.
+          row(forkID, 1, 2 * 3_600_000, "google-ai-plan", "gemini-4-neon", { input: 9_999 }),
+          row(forkID, 2, 10 * 60_000, "google-ai-plan", "gemini-4-neon", { input: 100 }),
+        ] as never)
+        .run()
+        .pipe(Effect.orDie)
+
+      const test = yield* googleFixture()
+      // Signed in 3 days and 30 minutes ago, by the test clock.
+      yield* db
+        .update(CredentialTable)
+        .set({ time_created: now - 3 * DAY - 30 * 60_000 })
+        .where(eq(CredentialTable.id, test.credential.id))
+        .run()
+        .pipe(Effect.orDie)
+      const entry = yield* test.entry
+      // 30d: neon 1500 + 2000 + 100, hydrogen 500, flash-lite 10 + 10. 24h: 1500 + 10 + 10 + 100.
+      expect(entry.groups[0]?.note).toBe(
+        [
+          "30d: 6 req · 4.1k tok (Neon 3 · Flash-Lite 2 · Hydrogen 1) · 24h: 4 req · 1.6k tok",
+          "No Google usage meter yet · Reconnect in 3d 23h",
+        ].join("\n"),
+      )
+    }),
+  )
+
+  it.effect(
+    "turns a daily-limit 429 into a limited plan window, keeps it as calibration, and clears it on success",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis
+        const test = yield* googleFixture({
+          googlePlugin: true,
+          io: {
+            readGoogleAIPlanUsage: () => Effect.succeed(googleUsage),
+            readCredentialCreatedAt: () => Effect.succeed(now - 2 * 3_600_000 + 5 * 60_000),
+          },
+        })
+        const event = yield* test.respond(
+          Response.json(
+            { error: { message: "You've reached today's AI Ultra limit for gemini-4-hydrogen in third-party apps." } },
+            { status: 429, headers: { "Retry-After": "19104" } },
+          ),
+        )
+        // The quota hook reads a clone: the session still gets the whole body.
+        expect(yield* Effect.promise(() => event.response.text())).toContain("usage limit")
+
+        const limited = yield* test.entry
+        expect(limited.status).toBe("ok")
+        const window = limited.groups[0]!.windows[0]!
+        expect(window).toMatchObject({
+          id: "plan-limit",
+          label: "Plan allowance",
+          usedPercent: 100,
+          limited: true,
+          detailText: "Hit at 42 req · 1.4M tok (30d) on Hydrogen",
+        })
+        expect(window.resetsAt).toBeGreaterThanOrEqual(now + 19_104_000)
+        expect(window.resetsAt).toBeLessThan(now + 19_104_000 + 60_000)
+        expect(limited.groups[0]!.windows).toHaveLength(1)
+        expect(limited.groups[0]?.note?.split("\n")[2]).toBe("Last limit hit: 42 req · 1.4M tok in 30d on Hydrogen")
+
+        yield* test.respond(new Response("{}", { status: 200 }))
+        const cleared = yield* test.entry
+        expect(cleared.status).toBe("info")
+        expect(cleared.groups[0]?.windows).toEqual([])
+        expect(cleared.groups[0]?.note?.split("\n")).toEqual([
+          "30d: 42 req · 1.4M tok (Neon 28 · Hydrogen 10 · Flash-Lite 4) · 24h: 12 req · 380k tok",
+          "No Google usage meter yet · Reconnect in 6d 22h",
+          "Last limit hit: 42 req · 1.4M tok in 30d on Hydrogen",
+        ])
+      }),
+  )
+
+  it.effect(
+    "treats a raw 402 usage limit as quota, reads its reset from the message, and keeps it past other models",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis
+        const test = yield* googleFixture({ io: { readGoogleAIPlanUsage: () => Effect.succeed(googleUsage) } })
+        yield* test.respond(
+          Response.json(
+            { error: { message: "You've reached your monthly usage limit for this plan. Please retry in 3h0m0s." } },
+            { status: 402 },
+          ),
+        )
+        const limited = yield* test.entry
+        const window = limited.groups[0]!.windows[0]!
+        expect(window).toMatchObject({ id: "plan-limit", limited: true })
+        expect(window.resetsAt).toBeGreaterThanOrEqual(now + 3 * 3_600_000)
+        expect(window.resetsAt).toBeLessThan(now + 3 * 3_600_000 + 60_000)
+
+        // The limit is per model: a success on another model leaves it in place.
+        yield* test.respond(new Response("{}", { status: 200 }), "gemini-4-neon")
+        expect((yield* test.entry).groups[0]?.windows.map((item) => item.id)).toEqual(["plan-limit"])
+        yield* test.respond(new Response("{}", { status: 200 }))
+        expect((yield* test.entry).groups[0]?.windows).toEqual([])
+      }),
+  )
+
+  it.effect("ignores plan eligibility, unsupported model and region errors", () =>
+    Effect.gen(function* () {
+      const test = yield* googleFixture({
+        googlePlugin: true,
+        io: { readGoogleAIPlanUsage: () => Effect.succeed(googleUsage) },
+      })
+      const responses = [
+        Response.json(
+          {
+            error: { message: "Using your Google AI plan requires an active subscription: https://one.google.com/ai" },
+          },
+          { status: 403 },
+        ),
+        Response.json({ error: { message: "This model is not supported for per-user quota." } }, { status: 400 }),
+        Response.json(
+          { error: { message: "Quota exceeded for metric: requests per day, limit: 0. Please upgrade your tier." } },
+          { status: 429 },
+        ),
+        Response.json({ error: { message: "User location is not supported for the API use." } }, { status: 400 }),
+      ]
+      for (const response of responses) {
+        const event = yield* test.respond(response)
+        expect(event.response.status).toBe(402)
+      }
+      const entry = yield* test.entry
+      expect(entry.groups[0]?.windows).toEqual([])
+      expect(entry.groups[0]?.note).not.toContain("Last limit hit")
+
+      // The same copy straight from Google, without the provider plugin's rewrite.
+      expect(
+        QuotaPlugin.classifyGoogleAIPlanError(
+          402,
+          "This model or feature isn't available on the Google AI Ultra plan. Switch to another Gemini model.",
+          0,
+        ),
+      ).toBeUndefined()
+      expect(
+        QuotaPlugin.classifyGoogleAIPlanError(
+          402,
+          "Your Google account doesn't have an eligible Google AI Ultra plan. Upgrade to Google AI Ultra.",
+          0,
+        ),
+      ).toBeUndefined()
+      expect(
+        QuotaPlugin.classifyGoogleAIPlanError(429, "Requests per day exceeded. Please upgrade your tier.", 0),
+      ).toBe("unsupported")
+      expect(
+        QuotaPlugin.classifyGoogleAIPlanError(429, "Requests per day exceeded. Please upgrade your tier.", 3600),
+      ).toBe("quota")
+      expect(QuotaPlugin.classifyGoogleAIPlanError(429, "Quota exceeded for requests per minute.", 15)).toBe("burst")
+      expect(QuotaPlugin.googleMessageWaitSeconds("It resets in 5h 18m.")).toBe(19_080)
+      expect(QuotaPlugin.googleMessageWaitSeconds("Please retry in 5h18m24s.")).toBe(19_104)
+      expect(QuotaPlugin.formatCount(950)).toBe("950")
+      expect(QuotaPlugin.formatCount(380_000)).toBe("380k")
+      expect(QuotaPlugin.formatCount(3_800_000)).toBe("3.8M")
+    }),
+  )
+
+  it.effect("shows a 1-minute burst window from a per-minute 429 until the next success", () =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis
+      const test = yield* googleFixture({ googlePlugin: true })
+      const event = yield* test.respond(
+        Response.json(
+          { error: { message: "Quota exceeded for requests per minute." } },
+          { status: 429, headers: { "Retry-After": "30" } },
+        ),
+      )
+      expect(event.response.status).toBe(429)
+      expect(yield* Effect.promise(() => event.response.text())).toContain("Retrying shortly")
+      const limited = yield* test.entry
+      const window = limited.groups[0]!.windows[0]!
+      expect(window).toMatchObject({
+        id: "burst",
+        label: "1-min burst",
+        usedPercent: 100,
+        limited: true,
+        periodMs: 60_000,
+      })
+      expect(window.resetsAt).toBeGreaterThanOrEqual(now + 30_000)
+      expect(window.resetsAt).toBeLessThan(now + 90_000)
+      expect(limited.groups[0]?.note).not.toContain("Last limit hit")
+
+      yield* test.respond(new Response("{}", { status: 200 }))
+      expect((yield* test.entry).groups[0]?.windows).toEqual([])
     }),
   )
 })

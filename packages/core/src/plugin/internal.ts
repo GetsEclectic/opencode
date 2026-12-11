@@ -15,6 +15,7 @@ import { Provider } from "../provider.js"
 import { Command } from "../command.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
+import { Database } from "../database/database.js"
 import { aiClient } from "../effect/app-node-platform.js"
 import { ConfigAgentPlugin } from "../config/plugin/agent.js"
 import { ConfigCommandPlugin } from "../config/plugin/command.js"
@@ -145,6 +146,8 @@ const nodes = [
   Command.node,
   Config.node,
   Credential.node,
+  // The quota plugin reads the plan sign-in time and OpenCode's own usage history for providers with no usage meter.
+  Database.node,
   Bus.node,
   Environment.node,
   FileAccess.node,

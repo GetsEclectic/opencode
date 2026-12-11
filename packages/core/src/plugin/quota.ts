@@ -3,11 +3,16 @@ export * as QuotaPlugin from "./quota.js"
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Quota } from "@opencode/schema/quota"
 import { Clock, Duration, Effect, Option, Schema, Semaphore, Stream } from "effect"
+import { eq, sql } from "drizzle-orm"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { readFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { Credential } from "../credential.js"
+import { CredentialTable } from "../credential/sql.js"
+import { Database } from "../database/database.js"
 import { Environment } from "../environment/index.js"
+import { SessionMessageTable, SessionTable } from "../session/sql.js"
 import { UsageLimits } from "../usage-limits.js"
 import { which } from "../util/which.js"
 import type { PluginInternal } from "./internal.js"
@@ -29,12 +34,25 @@ export interface ClaudeOAuthCredential {
   readonly accountID?: string
 }
 
+export interface GoogleAIPlanUsage {
+  readonly month: {
+    readonly requests: number
+    readonly tokens: number
+    readonly models: readonly { readonly modelID: string; readonly requests: number }[]
+  }
+  readonly day: { readonly requests: number; readonly tokens: number }
+}
+
 export interface IO {
   readonly homedir: () => string
   readonly env: () => Readonly<Record<string, string | undefined>>
   readonly whichAgy: () => string | undefined
   readonly runAgyUsage: (executable: string) => Promise<string>
   readonly readClaudeCredential: (configDir: string) => Promise<ClaudeOAuthCredential | undefined>
+  /** OpenCode's own record of Google AI plan calls; by default read from the session database when it is present. */
+  readonly readGoogleAIPlanUsage?: (now: number) => Effect.Effect<GoogleAIPlanUsage | undefined>
+  /** When the stored credential was created, i.e. the sign-in time; by default read from the credential table. */
+  readonly readCredentialCreatedAt?: (credentialID: string) => Effect.Effect<number | undefined>
 }
 
 const ClaudeCredentialFile = Schema.fromJsonString(
@@ -213,9 +231,20 @@ export const make = (io: IO = real) =>
       const http = yield* HttpClient.HttpClient
       const environment = yield* Effect.serviceOption(Environment.Service)
       const usageLimits = yield* Effect.serviceOption(UsageLimits.Service)
+      const database = Option.getOrUndefined(yield* Effect.serviceOption(Database.Service))
+      const credentials = Option.getOrUndefined(yield* Effect.serviceOption(Credential.Service))
       const local = !Option.isSome(environment) || environment.value.local
       const lock = Semaphore.makeUnsafe(1)
       const cache: { snapshot?: Quota.Snapshot } = {}
+      const scope = yield* Effect.scope
+      const google: GoogleAIPlanSources = {
+        storage: ctx.storage,
+        credentials,
+        usage: io.readGoogleAIPlanUsage ?? (database ? (now) => readGoogleAIPlanUsageFromDb(database, now) : undefined),
+        createdAt:
+          io.readCredentialCreatedAt ?? (database ? (id) => readCredentialCreatedAtFromDb(database, id) : undefined),
+        burst: {},
+      }
 
       const collect = Effect.fn("QuotaPlugin.collect")(function* () {
         const now = yield* Clock.currentTimeMillis
@@ -241,6 +270,7 @@ export const make = (io: IO = real) =>
                 local,
                 agyExecutable,
                 usageLimits: Option.getOrUndefined(usageLimits),
+                google,
                 providerID: provider.id,
                 name: provider.id === "opencode-go" ? "OpenCode" : provider.name,
               }).pipe(
@@ -312,6 +342,36 @@ export const make = (io: IO = real) =>
           .emit("updated", snapshot)
           .pipe(Effect.catchCause((cause) => Effect.logWarning("failed to publish quota update", { cause })))
 
+      // Google has no usage meter for the plan, so the plan's limits are learned from its own responses. Registered
+      // after GoogleAIPlanPlugin's hook, so this sees its rewritten responses as well as raw Google errors.
+      const refreshAndEmit = Effect.suspend(() => {
+        cache.snapshot = undefined
+        return get(true)
+      }).pipe(
+        Effect.asVoid,
+        Effect.catchCause((cause) =>
+          Effect.logWarning("failed to refresh quota after a Google AI plan response", { cause }),
+        ),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      )
+      yield* ctx.session.hook(
+        "http.response",
+        (event) =>
+          observeGoogleAIPlanResponse(google, {
+            status: event.response.status,
+            response: event.response,
+            modelID: event.model.id,
+          }).pipe(
+            Effect.flatMap((changed) => {
+              cache.snapshot = undefined
+              return changed ? refreshAndEmit : Effect.void
+            }),
+            Effect.catchCause((cause) => Effect.logWarning("failed to observe Google AI plan response", { cause })),
+          ),
+        { providerID: GOOGLE_AI_PLAN_ID },
+      )
+
       yield* ctx.event
         .subscribe({
           types: ["model.updated", "integration.updated", "plugin.updated"],
@@ -342,9 +402,13 @@ function readProviderQuota(input: {
   readonly local: boolean
   readonly agyExecutable: string | undefined
   readonly usageLimits: UsageLimits.Interface | undefined
+  readonly google: GoogleAIPlanSources
   readonly providerID: string
   readonly name: string
 }): Effect.Effect<Quota.ProviderEntry> {
+  if (input.providerID === GOOGLE_AI_PLAN_ID) {
+    return readGoogleAIPlan(input.ctx, input.google, input.providerID, input.name)
+  }
   if (input.providerID === "claude-agent") {
     return input.local
       ? readClaudeAgent(input.ctx, input.http, input.io, input.name)
@@ -927,6 +991,412 @@ const readOpenRouter = Effect.fn("QuotaPlugin.readOpenRouter")(function* (
     ),
   )
 })
+
+const GOOGLE_AI_PLAN_ID = "google-ai-plan"
+const GOOGLE_AI_PLAN_STATE_KEY = "quota.google-ai-plan.state"
+const DAY_MS = 86_400_000
+// Google signs plan connections out after 7 days, so the user has to sign in again on that schedule.
+const GOOGLE_RECONNECT_MS = 7 * DAY_MS
+const GOOGLE_BURST_DEFAULT_SECONDS = 15
+const GOOGLE_BURST_MAX_SECONDS = 120
+
+interface GoogleAIPlanSources {
+  readonly storage: Context["storage"]
+  readonly credentials: Credential.Interface | undefined
+  readonly usage: ((now: number) => Effect.Effect<GoogleAIPlanUsage | undefined>) | undefined
+  readonly createdAt: ((credentialID: string) => Effect.Effect<number | undefined>) | undefined
+  /** The 1-minute burst limit lasts seconds, so it is kept in memory only. */
+  readonly burst: { until?: number }
+}
+
+const GoogleLimitHit = Schema.Struct({
+  limitedAt: Schema.Finite,
+  resetsAt: Schema.optional(Schema.Finite),
+  modelID: Schema.optional(Schema.String),
+  message: Schema.optional(Schema.String),
+  monthRequests: Schema.Finite,
+  monthTokens: Schema.Finite,
+  dayRequests: Schema.Finite,
+  dayTokens: Schema.Finite,
+})
+type GoogleLimitHit = typeof GoogleLimitHit.Type
+
+const GoogleAIPlanState = Schema.Struct({
+  activeLimit: Schema.optional(GoogleLimitHit),
+  lastLimitHit: Schema.optional(GoogleLimitHit),
+})
+type GoogleAIPlanState = typeof GoogleAIPlanState.Type
+const decodeGoogleAIPlanState = Schema.decodeUnknownOption(GoogleAIPlanState)
+
+const GoogleErrorBody = Schema.fromJsonString(
+  Schema.Struct({
+    error: Schema.Union([Schema.String, Schema.Struct({ message: Schema.optional(Schema.String) })]),
+  }),
+)
+const decodeGoogleErrorBody = Schema.decodeUnknownOption(GoogleErrorBody)
+
+const GOOGLE_MODEL_NAMES: Readonly<Record<string, string>> = {
+  "gemini-4-neon": "Neon",
+  "gemini-4-hydrogen": "Hydrogen",
+  "gemini-4-carbon": "Carbon",
+  "gemini-3.5-flash-lite": "Flash-Lite",
+  "gemini-flash-lite-latest": "Flash-Lite",
+}
+
+export function googleModelName(modelID: string) {
+  return GOOGLE_MODEL_NAMES[modelID] ?? modelID.replace(/^gemini-/, "")
+}
+
+const readGoogleAIPlanState = (storage: Context["storage"]) =>
+  storage
+    .get(GOOGLE_AI_PLAN_STATE_KEY)
+    .pipe(Effect.map((value): GoogleAIPlanState => Option.getOrUndefined(decodeGoogleAIPlanState(value)) ?? {}))
+
+const writeGoogleAIPlanState = (storage: Context["storage"], state: GoogleAIPlanState) =>
+  storage.set(GOOGLE_AI_PLAN_STATE_KEY, JSON.parse(JSON.stringify(state)) as Schema.Json)
+
+const readGoogleAIPlanUsageSafe = (google: GoogleAIPlanSources, now: number) =>
+  google.usage
+    ? google
+        .usage(now)
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("failed to read Google AI plan usage", { cause }).pipe(Effect.as(undefined)),
+          ),
+        )
+    : Effect.succeed(undefined)
+
+const readGoogleAIPlan = Effect.fn("QuotaPlugin.readGoogleAIPlan")(function* (
+  ctx: Context,
+  google: GoogleAIPlanSources,
+  providerID: string,
+  name: string,
+) {
+  const now = yield* Clock.currentTimeMillis
+  // The stored credential, never resolved: a quota poll must not refresh the OAuth token.
+  const connection = yield* ctx.integration.connection
+    .active(GOOGLE_AI_PLAN_ID)
+    .pipe(Effect.orElseSucceed(() => undefined))
+  const credentialID = connection?.type === "credential" ? connection.id : undefined
+  const stored =
+    credentialID && google.credentials
+      ? yield* google.credentials.get(Credential.ID.make(credentialID)).pipe(Effect.orElseSucceed(() => undefined))
+      : undefined
+  const metadata = stored?.value.type === "oauth" ? stored.value.metadata : undefined
+  const email =
+    (typeof metadata?.email === "string" && metadata.email !== "" ? metadata.email : undefined) ??
+    (connection?.type === "credential" && connection.label !== "" ? connection.label : undefined)
+  const createdAt =
+    credentialID && google.createdAt
+      ? yield* google.createdAt(credentialID).pipe(Effect.orElseSucceed(() => undefined))
+      : undefined
+  const usage = yield* readGoogleAIPlanUsageSafe(google, now)
+  const state = yield* readGoogleAIPlanState(google.storage).pipe(Effect.orElseSucceed((): GoogleAIPlanState => ({})))
+  return googleAIPlanEntry({
+    providerID,
+    name,
+    now,
+    email,
+    createdAt,
+    usage,
+    state,
+    burstUntil: google.burst.until,
+  })
+})
+
+export function googleAIPlanEntry(input: {
+  readonly providerID: string
+  readonly name: string
+  readonly now: number
+  readonly email?: string
+  readonly createdAt?: number
+  readonly usage?: GoogleAIPlanUsage
+  readonly state: GoogleAIPlanState
+  readonly burstUntil?: number
+}): Quota.ProviderEntry {
+  const windows: Quota.Window[] = []
+  const active = input.state.activeLimit
+  if (active && (active.resetsAt === undefined || active.resetsAt > input.now)) {
+    windows.push({
+      id: "plan-limit",
+      label: "Plan allowance",
+      usedPercent: 100,
+      remainingText: "Limit reached",
+      detailText: `Hit at ${formatCount(active.monthRequests)} req · ${formatCount(active.monthTokens)} tok (30d)${
+        active.modelID ? ` on ${googleModelName(active.modelID)}` : ""
+      }`,
+      ...(active.resetsAt !== undefined ? { resetsAt: active.resetsAt } : {}),
+      limited: true,
+    })
+  }
+  if (input.burstUntil !== undefined && input.burstUntil > input.now) {
+    windows.push({
+      id: "burst",
+      label: "1-min burst",
+      usedPercent: 100,
+      remainingText: "Rate limited",
+      resetsAt: input.burstUntil,
+      periodMs: 60_000,
+      limited: true,
+    })
+  }
+  const lines: string[] = []
+  if (input.usage) lines.push(googleUsageLine(input.usage))
+  lines.push(
+    input.createdAt === undefined
+      ? "No Google usage meter yet"
+      : `No Google usage meter yet · ${googleReconnectText(input.createdAt, input.now)}`,
+  )
+  const last = input.state.lastLimitHit
+  if (last) {
+    lines.push(
+      `Last limit hit: ${formatCount(last.monthRequests)} req · ${formatCount(last.monthTokens)} tok in 30d${
+        last.modelID ? ` on ${googleModelName(last.modelID)}` : ""
+      }`,
+    )
+  }
+  return summarizeGroups(input.providerID, input.name, [
+    {
+      id: "ultra",
+      title: input.email ?? "Google AI Ultra",
+      plan: "Ultra",
+      note: lines.join("\n"),
+      windows,
+    },
+  ])
+}
+
+function googleUsageLine(usage: GoogleAIPlanUsage) {
+  if (usage.month.requests <= 0) return "No OpenCode usage recorded yet (30d)"
+  const models = usage.month.models
+    .filter((model) => model.requests > 0)
+    .map((model) => `${googleModelName(model.modelID)} ${model.requests}`)
+  const breakdown = models.length > 0 ? ` (${models.join(" · ")})` : ""
+  return `30d: ${formatCount(usage.month.requests)} req · ${formatCount(usage.month.tokens)} tok${breakdown} · 24h: ${formatCount(
+    usage.day.requests,
+  )} req · ${formatCount(usage.day.tokens)} tok`
+}
+
+function googleReconnectText(createdAt: number, now: number) {
+  const left = createdAt + GOOGLE_RECONNECT_MS - now
+  if (left <= 0) return "Sign-in may have expired - reconnect with Google"
+  return `Reconnect in ${formatRemaining(left)}`
+}
+
+function formatRemaining(ms: number) {
+  const minutes = Math.max(1, Math.floor(ms / 60_000))
+  const days = Math.floor(minutes / 1440)
+  const hours = Math.floor((minutes % 1440) / 60)
+  const mins = minutes % 60
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${mins}m`
+  return `${mins}m`
+}
+
+export function formatCount(value: number) {
+  const n = Math.max(0, Math.round(value))
+  if (n < 1_000) return String(n)
+  if (n < 10_000) return `${trimDecimal(n / 1_000)}k`
+  if (n < 1_000_000) return `${Math.round(n / 1_000)}k`
+  if (n < 10_000_000) return `${trimDecimal(n / 1_000_000)}M`
+  return `${Math.round(n / 1_000_000)}M`
+}
+
+function trimDecimal(value: number) {
+  return value.toFixed(1).replace(/\.0$/, "")
+}
+
+// Classifies a Google AI plan response, raw or as rewritten by GoogleAIPlanPlugin, and records what it says about the
+// plan's limits. Returns true when the change should reach open Quota views right away.
+const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanResponse")(function* (
+  google: GoogleAIPlanSources,
+  input: { readonly status: number; readonly response: Response; readonly modelID: string },
+) {
+  const now = yield* Clock.currentTimeMillis
+  if (input.status >= 200 && input.status < 300) {
+    const hadBurst = google.burst.until !== undefined
+    google.burst.until = undefined
+    const state = yield* readGoogleAIPlanState(google.storage)
+    const active = state.activeLimit
+    const clears =
+      active !== undefined &&
+      (active.resetsAt === undefined || active.modelID === undefined || active.modelID === input.modelID)
+    if (clears) {
+      yield* writeGoogleAIPlanState(google.storage, { lastLimitHit: state.lastLimitHit ?? active })
+    }
+    return hadBurst || clears
+  }
+  if (input.status !== 402 && input.status !== 429) return false
+  // Clone so the session still reads the body.
+  const text = yield* Effect.promise(() =>
+    input.response
+      .clone()
+      .text()
+      .catch(() => ""),
+  )
+  const message = googleErrorMessage(text)
+  const wait =
+    googleRetryAfterSeconds(input.response.headers.get("retry-after"), now) || googleMessageWaitSeconds(message)
+  const kind = classifyGoogleAIPlanError(input.status, message, wait)
+  if (kind === "quota") {
+    const usage = yield* readGoogleAIPlanUsageSafe(google, now)
+    const hit: GoogleLimitHit = {
+      limitedAt: now,
+      ...(wait > 0 ? { resetsAt: now + Math.round(wait * 1000) } : {}),
+      ...(input.modelID ? { modelID: input.modelID } : {}),
+      ...(message ? { message: message.slice(0, 300) } : {}),
+      monthRequests: usage?.month.requests ?? 0,
+      monthTokens: usage?.month.tokens ?? 0,
+      dayRequests: usage?.day.requests ?? 0,
+      dayTokens: usage?.day.tokens ?? 0,
+    }
+    yield* writeGoogleAIPlanState(google.storage, { activeLimit: hit, lastLimitHit: hit })
+    return true
+  }
+  if (kind === "burst") {
+    const seconds = Math.min(GOOGLE_BURST_MAX_SECONDS, Math.max(1, wait > 0 ? wait : GOOGLE_BURST_DEFAULT_SECONDS))
+    google.burst.until = now + Math.round(seconds * 1000)
+    return true
+  }
+  return false
+})
+
+const GOOGLE_QUOTA_PATTERN = /usage limit|daily limit|today's .*limit|per day|monthly.*limit/i
+// Plan eligibility, unsupported models and regions: none of these is a spent allowance.
+const GOOGLE_NOT_QUOTA_PATTERN =
+  /isn't available|is not available|doesn't have an eligible|eligible .*plan|region|location is not supported/i
+
+export function classifyGoogleAIPlanError(
+  status: number,
+  message: string,
+  waitSeconds: number,
+): "quota" | "burst" | "unsupported" | undefined {
+  if (GOOGLE_NOT_QUOTA_PATTERN.test(message)) return status === 429 ? "unsupported" : undefined
+  const quota = GOOGLE_QUOTA_PATTERN.test(message)
+  // A zero limit, or a request to upgrade the tier with no reset time, means the plan doesn't include the model.
+  const unsupported = /limit: 0\b/i.test(message) || (/upgrade your tier/i.test(message) && waitSeconds <= 0)
+  if (status === 402) return quota && !unsupported ? "quota" : undefined
+  if (status !== 429) return undefined
+  if (unsupported) return "unsupported"
+  return quota ? "quota" : "burst"
+}
+
+function googleErrorMessage(text: string) {
+  const error = Option.getOrUndefined(decodeGoogleErrorBody(text))?.error
+  if (error === undefined) return text.slice(0, 500)
+  return typeof error === "string" ? error : (error.message ?? "")
+}
+
+// Retry-After is seconds or an HTTP date.
+export function googleRetryAfterSeconds(value: string | null, now: number) {
+  if (!value) return 0
+  const seconds = Number(value)
+  if (Number.isFinite(seconds)) return Math.max(0, seconds)
+  const date = Date.parse(value)
+  return Number.isNaN(date) ? 0 : Math.max(0, (date - now) / 1000)
+}
+
+// Google's "Please retry in 5h18m24s", or GoogleAIPlanPlugin's "It resets in 5h 18m."
+export function googleMessageWaitSeconds(message: string) {
+  const match = /(?:retry|resets) in ((?:\s*\d+(?:\.\d+)?\s*[hms](?![a-z]))+)/i.exec(message)?.[1]
+  if (!match) return 0
+  const unit = { h: 3600, m: 60, s: 1 }
+  return [...match.matchAll(/(\d+(?:\.\d+)?)\s*([hms])/gi)].reduce(
+    (sum, part) => sum + Number(part[1]) * unit[part[2]!.toLowerCase() as keyof typeof unit],
+    0,
+  )
+}
+
+type GoogleUsageRow = {
+  modelID: string | null
+  requests: number
+  tokens: number | null
+  dayRequests: number | null
+  dayTokens: number | null
+}
+
+// Each assistant message is one plan request. Session usage events (title, compaction, generate, suggest) carry no
+// provider, so they can't be attributed to the plan and are left out rather than guessed at. The fork guard matches
+// SessionStats so a forked session's copied history is not counted twice.
+function readGoogleAIPlanUsageFromDb(database: Database.Interface, now: number) {
+  const monthFrom = now - 30 * DAY_MS
+  const dayFrom = now - DAY_MS
+  return database.db
+    .all<GoogleUsageRow>(
+      sql`
+      WITH rows AS (
+        SELECT
+          message.time_created AS timeCreated,
+          json_extract(message.data, '$.model.id') AS modelID,
+          coalesce(json_extract(message.data, '$.tokens.input'), 0)
+            + coalesce(json_extract(message.data, '$.tokens.output'), 0)
+            + coalesce(json_extract(message.data, '$.tokens.reasoning'), 0)
+            + coalesce(json_extract(message.data, '$.tokens.cache.read'), 0)
+            + coalesce(json_extract(message.data, '$.tokens.cache.write'), 0) AS tokens
+        FROM ${SessionMessageTable} AS message
+        JOIN ${SessionTable} AS session ON session.id = message.session_id
+        WHERE message.type = 'assistant'
+          AND message.time_created >= ${monthFrom}
+          AND json_extract(message.data, '$.model.providerID') = ${GOOGLE_AI_PLAN_ID}
+          AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
+      )
+      SELECT
+        modelID,
+        count(*) AS requests,
+        sum(tokens) AS tokens,
+        sum(CASE WHEN timeCreated >= ${dayFrom} THEN 1 ELSE 0 END) AS dayRequests,
+        sum(CASE WHEN timeCreated >= ${dayFrom} THEN tokens ELSE 0 END) AS dayTokens
+      FROM rows
+      GROUP BY modelID
+    `,
+    )
+    .pipe(
+      Effect.orDie,
+      Effect.map((rows): GoogleAIPlanUsage => {
+        const models = new Map<string, number>()
+        const totals = { requests: 0, tokens: 0, dayRequests: 0, dayTokens: 0 }
+        for (const row of rows) {
+          totals.requests += row.requests
+          totals.tokens += row.tokens ?? 0
+          totals.dayRequests += row.dayRequests ?? 0
+          totals.dayTokens += row.dayTokens ?? 0
+          if (row.modelID) models.set(row.modelID, (models.get(row.modelID) ?? 0) + row.requests)
+        }
+        return {
+          month: {
+            requests: totals.requests,
+            tokens: totals.tokens,
+            models: mergeGoogleModels([...models].map(([modelID, requests]) => ({ modelID, requests }))),
+          },
+          day: { requests: totals.dayRequests, tokens: totals.dayTokens },
+        }
+      }),
+    )
+}
+
+// Models that share a display name (the Flash-Lite aliases) are one row, busiest first.
+function mergeGoogleModels(models: readonly { modelID: string; requests: number }[]) {
+  const merged = new Map<string, { modelID: string; requests: number }>()
+  for (const model of models) {
+    const key = googleModelName(model.modelID)
+    const current = merged.get(key)
+    if (current) current.requests += model.requests
+    else merged.set(key, { ...model })
+  }
+  return [...merged.values()].toSorted((a, b) => b.requests - a.requests)
+}
+
+function readCredentialCreatedAtFromDb(database: Database.Interface, credentialID: string) {
+  return database.db
+    .select({ created: CredentialTable.time_created })
+    .from(CredentialTable)
+    .where(eq(CredentialTable.id, Credential.ID.make(credentialID)))
+    .get()
+    .pipe(
+      Effect.orDie,
+      Effect.map((row) => row?.created),
+    )
+}
 
 function summarizeGroups(providerID: string, name: string, groups: readonly Quota.Group[]): Quota.ProviderEntry {
   const hasWindows = groups.some((group) => group.windows.length > 0)
