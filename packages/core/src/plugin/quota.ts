@@ -73,11 +73,33 @@ const AnthropicBucket = Schema.Struct({
   resets_at: Schema.optional(Schema.NullOr(Schema.String)),
 })
 
+const AnthropicLimitScopeTarget = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.String)),
+  display_name: Schema.optional(Schema.NullOr(Schema.String)),
+})
+
+const AnthropicLimitScopeValue = Schema.Union([Schema.String, AnthropicLimitScopeTarget])
+
+const AnthropicLimitScope = Schema.Struct({
+  model: Schema.optional(Schema.NullOr(AnthropicLimitScopeValue)),
+  surface: Schema.optional(Schema.NullOr(AnthropicLimitScopeValue)),
+})
+
+const AnthropicLimit = Schema.Struct({
+  kind: Schema.optional(Schema.NullOr(Schema.String)),
+  group: Schema.optional(Schema.NullOr(Schema.String)),
+  percent: Schema.optional(Schema.NullOr(Schema.Finite)),
+  percent_precise: Schema.optional(Schema.NullOr(Schema.Finite)),
+  resets_at: Schema.optional(Schema.NullOr(Schema.String)),
+  scope: Schema.optional(Schema.NullOr(AnthropicLimitScope)),
+})
+
 const AnthropicUsage = Schema.Struct({
   five_hour: Schema.optional(Schema.NullOr(AnthropicBucket)),
   seven_day: Schema.optional(Schema.NullOr(AnthropicBucket)),
   seven_day_opus: Schema.optional(Schema.NullOr(AnthropicBucket)),
   seven_day_sonnet: Schema.optional(Schema.NullOr(AnthropicBucket)),
+  limits: Schema.optional(Schema.NullOr(Schema.Array(AnthropicLimit))),
 })
 
 const ChatGPTWindow = Schema.Struct({
@@ -363,8 +385,7 @@ const readClaudeAgent = Effect.fn("QuotaPlugin.readClaudeAgent")(function* (
   }
   const configured = yield* ClaudeProvider.configDirs(ctx)
   const envDir = io.env().CLAUDE_CONFIG_DIR
-  const dirs =
-    configured.length > 0 ? configured : [envDir ? path.resolve(envDir) : path.join(io.homedir(), ".claude")]
+  const dirs = configured.length > 0 ? configured : [envDir ? path.resolve(envDir) : path.join(io.homedir(), ".claude")]
 
   const read = yield* Effect.all(
     dirs.map((dir) =>
@@ -446,18 +467,23 @@ function fetchAnthropicOAuthGroup(
     Effect.flatMap(HttpClientResponse.filterStatusOk),
     Effect.flatMap(HttpClientResponse.schemaBodyJson(AnthropicUsage)),
     Effect.map((usage): Quota.Group => {
+      const weekly =
+        usage.seven_day?.utilization !== null && usage.seven_day?.utilization !== undefined
+          ? usage.seven_day
+          : anthropicFallbackLimitBucket(usage.limits, "weekly_all")
       const fiveHour =
         usage.five_hour?.utilization !== null && usage.five_hour?.utilization !== undefined
           ? usage.five_hour
-          : usage.seven_day?.utilization !== null && usage.seven_day?.utilization !== undefined
+          : weekly?.utilization !== null && weekly?.utilization !== undefined
             ? { utilization: 0, resets_at: null }
             : undefined
-      const windows = [
+      const baseWindows = [
         anthropicWindow("5h", "5-hour", FIVE_HOURS_MS, fiveHour),
-        anthropicWindow("7d", "Weekly", WEEK_MS, usage.seven_day),
+        anthropicWindow("7d", "Weekly", WEEK_MS, weekly),
         anthropicWindow("7d-opus", "Weekly (Opus)", WEEK_MS, usage.seven_day_opus),
         anthropicWindow("7d-sonnet", "Weekly (Sonnet)", WEEK_MS, usage.seven_day_sonnet),
       ].filter((item): item is Quota.Window => item !== undefined)
+      const windows = [...baseWindows, ...anthropicScopedWindows(usage.limits, baseWindows)]
       return {
         id: input.id,
         ...(input.title ? { title: input.title } : {}),
@@ -478,10 +504,77 @@ function fetchAnthropicOAuthGroup(
   )
 }
 
+function anthropicFallbackLimitBucket(
+  limits: readonly (typeof AnthropicLimit.Type)[] | null | undefined,
+  kind: string,
+): typeof AnthropicBucket.Type | undefined {
+  const match = limits?.find((limit) => limit.kind?.toLowerCase() === kind && !limit.scope)
+  if (!match) return undefined
+  const utilization = match.percent ?? match.percent_precise
+  if (utilization === null || utilization === undefined) return undefined
+  return { utilization, resets_at: match.resets_at }
+}
+
+function anthropicScopedWindows(
+  limits: readonly (typeof AnthropicLimit.Type)[] | null | undefined,
+  existing: readonly Quota.Window[],
+): Quota.Window[] {
+  if (!limits || limits.length === 0) return []
+  const seen = new Set(existing.map((window) => window.label.toLowerCase()))
+  const windows: Quota.Window[] = []
+  for (const limit of limits) {
+    const scopeName = anthropicScopeName(limit.scope)
+    if (!scopeName) continue
+    const utilization = limit.percent ?? limit.percent_precise
+    if (utilization === null || utilization === undefined) continue
+    const { idPrefix, labelPrefix, periodMs } = anthropicLimitPeriod(limit.group, limit.kind)
+    const label = labelPrefix ? `${labelPrefix} (${scopeName})` : scopeName
+    const key = label.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const slug = scopeName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+    const window = anthropicWindow(`${idPrefix}-${slug || "scoped"}`, label, periodMs, {
+      utilization,
+      resets_at: limit.resets_at,
+    })
+    if (window) windows.push(window)
+  }
+  return windows
+}
+
+function anthropicScopeTargetName(target: typeof AnthropicLimitScopeValue.Type | null | undefined): string | undefined {
+  if (!target) return undefined
+  if (typeof target === "string") return target.trim() || undefined
+  return target.display_name?.trim() || target.id?.trim() || undefined
+}
+
+function anthropicScopeName(scope: typeof AnthropicLimitScope.Type | null | undefined): string | undefined {
+  if (!scope) return undefined
+  const parts = [anthropicScopeTargetName(scope.model), anthropicScopeTargetName(scope.surface)].filter(
+    (part): part is string => part !== undefined,
+  )
+  return parts.length > 0 ? parts.join(" · ") : undefined
+}
+
+function anthropicLimitPeriod(group: string | null | undefined, kind: string | null | undefined) {
+  const g = group?.toLowerCase()
+  const k = kind?.toLowerCase()
+  if (g === "weekly" || k?.startsWith("weekly")) {
+    return { idPrefix: "7d", labelPrefix: "Weekly", periodMs: WEEK_MS }
+  }
+  if (g === "five_hour" || g === "5h" || k?.startsWith("five_hour")) {
+    return { idPrefix: "5h", labelPrefix: "5-hour", periodMs: FIVE_HOURS_MS }
+  }
+  return { idPrefix: "scoped", labelPrefix: undefined, periodMs: undefined }
+}
+
 function anthropicWindow(
   id: string,
   label: string,
-  periodMs: number,
+  periodMs: number | undefined,
   bucket: typeof AnthropicBucket.Type | null | undefined,
 ): Quota.Window | undefined {
   if (!bucket || bucket.utilization === null || bucket.utilization === undefined) return undefined
@@ -494,7 +587,7 @@ function anthropicWindow(
     usedPercent: used,
     remainingText: `${left}% left`,
     ...(resetsAt !== undefined ? { resetsAt } : {}),
-    periodMs,
+    ...(periodMs !== undefined ? { periodMs } : {}),
     limited: used >= 100,
   }
 }
@@ -550,8 +643,22 @@ function chatgptWindows(
   if (!limit) return []
   const reached = limit.limit_reached === true
   return [
-    chatgptWindow(prefix ? `${prefix}-primary` : "primary", limit.primary_window, "5-hour", FIVE_HOURS_MS, reached, prefix),
-    chatgptWindow(prefix ? `${prefix}-secondary` : "secondary", limit.secondary_window, "Weekly", WEEK_MS, reached, prefix),
+    chatgptWindow(
+      prefix ? `${prefix}-primary` : "primary",
+      limit.primary_window,
+      "5-hour",
+      FIVE_HOURS_MS,
+      reached,
+      prefix,
+    ),
+    chatgptWindow(
+      prefix ? `${prefix}-secondary` : "secondary",
+      limit.secondary_window,
+      "Weekly",
+      WEEK_MS,
+      reached,
+      prefix,
+    ),
   ].filter((item): item is Quota.Window => item !== undefined)
 }
 
@@ -581,7 +688,12 @@ function chatgptWindow(
   }
 }
 
-function readAntigravity(providerID: string, name: string, io: IO, executable: string): Effect.Effect<Quota.ProviderEntry> {
+function readAntigravity(
+  providerID: string,
+  name: string,
+  io: IO,
+  executable: string,
+): Effect.Effect<Quota.ProviderEntry> {
   return Effect.tryPromise(() => io.runAgyUsage(executable)).pipe(
     Effect.map((stdout): Quota.ProviderEntry => {
       const parsed = Option.getOrUndefined(decodeAgyUsage(stdout.trim()))
@@ -601,7 +713,11 @@ function readAntigravity(providerID: string, name: string, io: IO, executable: s
             usedPercent: used,
             remainingText: `${remaining}% left`,
             ...(resetsAt !== undefined ? { resetsAt } : {}),
-            ...(bucket.window === "5h" ? { periodMs: FIVE_HOURS_MS } : bucket.window === "weekly" ? { periodMs: WEEK_MS } : {}),
+            ...(bucket.window === "5h"
+              ? { periodMs: FIVE_HOURS_MS }
+              : bucket.window === "weekly"
+                ? { periodMs: WEEK_MS }
+                : {}),
             limited: remaining <= 0,
           }
         })
@@ -688,9 +804,7 @@ const readOpenCode = Effect.fn("QuotaPlugin.readOpenCode")(function* (
     return infoEntry(
       providerID,
       name,
-      info.workspace.name
-        ? `Console (${info.workspace.name}) · credit balance only`
-        : "Console · credit balance only",
+      info.workspace.name ? `Console (${info.workspace.name}) · credit balance only` : "Console · credit balance only",
     )
   }
   return summarizeGroups(providerID, name, groups)
@@ -814,11 +928,7 @@ const readOpenRouter = Effect.fn("QuotaPlugin.readOpenRouter")(function* (
   )
 })
 
-function summarizeGroups(
-  providerID: string,
-  name: string,
-  groups: readonly Quota.Group[],
-): Quota.ProviderEntry {
+function summarizeGroups(providerID: string, name: string, groups: readonly Quota.Group[]): Quota.ProviderEntry {
   const hasWindows = groups.some((group) => group.windows.length > 0)
   const hasError = groups.some((group) => group.error !== undefined)
   const status: Quota.Status = hasWindows ? "ok" : hasError ? "error" : "info"
