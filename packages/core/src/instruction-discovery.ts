@@ -6,6 +6,7 @@ import { createPatch } from "diff"
 import { Bus } from "./bus.js"
 import { Instructions } from "./instructions/index.js"
 import { State } from "./state.js"
+import { Wildcard } from "./util/wildcard.js"
 
 export class File extends Schema.Class<File>("InstructionDiscovery.File")({
   // An absolute file path, or the URL of a configured remote instruction.
@@ -43,7 +44,8 @@ export interface Interface extends State.Transformable<Editor> {
   // Read CLAUDE.md where no AGENTS.md exists, and ~/.claude/CLAUDE.md when the global AGENTS.md is missing.
   readonly claude: boolean
   readonly list: () => Effect.Effect<File[] | Instructions.Unavailable>
-  readonly load: () => Effect.Effect<Instructions.List>
+  /** `exclude` drops the files an agent opted out of; see `excluded`. */
+  readonly load: (options?: { readonly exclude?: ReadonlyArray<string> }) => Effect.Effect<Instructions.List>
 }
 
 export const Options = Schema.Struct({
@@ -105,9 +107,11 @@ export const layer = (options?: Options) =>
         transform: state.transform,
         reload: state.reload,
         list,
-        load: Effect.fn("InstructionDiscovery.load")(function* () {
-          const files = yield* list()
-          if (!Array.isArray(files)) return source(files)
+        load: Effect.fn("InstructionDiscovery.load")(function* (options) {
+          const listed = yield* list()
+          if (!Array.isArray(listed)) return source(listed)
+          const exclude = options?.exclude ?? []
+          const files = exclude.length === 0 ? listed : listed.filter((file) => !excluded(file.path, exclude))
           return source(files.length === 0 ? Instructions.removed : files)
         }),
       })
@@ -123,6 +127,16 @@ export function configured(options?: Options) {
 }
 
 export const node = configured()
+
+/**
+ * Whether an agent's `instructionsExclude` drops this file. A pattern without "/" matches the file name, so
+ * "user.md" drops every user.md; one with "/" matches the whole path or URL. `*` and `?` are wildcards.
+ */
+export function excluded(filepath: string, patterns: ReadonlyArray<string>) {
+  const normalized = filepath.replaceAll("\\", "/")
+  const name = normalized.slice(normalized.lastIndexOf("/") + 1)
+  return patterns.some((pattern) => Wildcard.match(pattern.includes("/") ? normalized : name, pattern, false))
+}
 
 // CLAUDE.md stands in for AGENTS.md in a directory that has none.
 export function filenames(discovery: Pick<Interface, "claude">) {

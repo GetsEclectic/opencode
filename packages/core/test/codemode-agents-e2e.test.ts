@@ -13,6 +13,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
+import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
@@ -35,11 +36,11 @@ import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Skill } from "@opencode/core/skill"
 import { Tool } from "@opencode/core/tool"
 import { CodeModeAgentsPlugin } from "@opencode/core/tool/plugin/codemode-agents"
-import { CallID } from "@opencode/schema/tool"
+import { CallID, Tool as ToolSchema } from "@opencode/schema/tool"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { Context, Deferred, Effect, Fiber, Layer, Ref, Result, Schema, Stream } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer, Predicate, Ref, Result, Schema, Stream } from "effect"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -816,5 +817,167 @@ describe("agent.start() worker handles", () => {
       const promptError = yield* h.sessions.prompt({ sessionID: deadWorkerID, text: "after restart" }).pipe(Effect.flip)
       expect(promptError._tag).toBe("Session.ClosedError")
     }),
+  )
+})
+
+describe("agent() plugin tool hooks", () => {
+  type Before = PluginHooks.Domains["tool"]["execute.before"]
+  type After = PluginHooks.Domains["tool"]["execute.after"]
+
+  // Registers spawnable chat models and tool hooks in the harness's location, the way a plugin would.
+  const setup = Effect.fnUntraced(function* (
+    h: Effect.Success<ReturnType<typeof harness>>,
+    before: (event: Before) => Effect.Effect<void, ToolSchema.Error>,
+    after: (event: After) => Effect.Effect<void> = () => Effect.void,
+  ) {
+    const context = h.locations.get(h.location)
+    yield* Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const models = yield* Model.Service
+      const hooks = yield* PluginHooks.Service
+      yield* providers.transform((editor) => editor.update(Provider.ID.make("test"), () => {}))
+      yield* models.transform((editor) => {
+        for (const id of ["challenger", "explicit"])
+          editor.update(Provider.ID.make("test"), Model.ID.make(id), (model) => {
+            model.enabled = true
+          })
+      })
+      yield* hooks.register("tool", "execute.before", before)
+      yield* hooks.register("tool", "execute.after", after)
+    }).pipe(Effect.provide(context))
+  })
+
+  const childModels = (h: Effect.Success<ReturnType<typeof harness>>) =>
+    h.sessions
+      .list({ parentID: h.parent.id })
+      .pipe(
+        Effect.map((page) =>
+          page.data.map((session) => ({ id: String(session.id), model: String(session.model?.id) })),
+        ),
+      )
+
+  e2e.live("lets a hook pick the model of agent() and agent.start() spawns and reports each child's id", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      const seen: Before[] = []
+      const done: After[] = []
+      yield* setup(
+        h,
+        (event) =>
+          Effect.sync(() => {
+            if (event.tool !== "subagent" || !event.codemode) return
+            seen.push({ ...event })
+            if (Predicate.isObject(event.input) && event.input.model === undefined)
+              event.input = { ...event.input, model: "test/challenger" }
+          }),
+        (event) => Effect.sync(() => void (event.tool === "subagent" && done.push(event))),
+      )
+      const result = yield* h.run(
+        `const one = await agent("Say hi", { agent: "reviewer", label: "greeter" })
+const worker = await agent.start({ agent: "reviewer" })
+const two = await worker.ask("Say hi again")
+await worker.close()
+return [one, two]`,
+        { reviewer: [TestLLM.text("hi", "child-1"), TestLLM.text("hi again", "child-2")] },
+      )
+      expect(JSON.parse(result)).toEqual(["hi", "hi again"])
+      expect(seen.map((event) => event.input)).toEqual([
+        { agent: "reviewer", description: "greeter" },
+        { agent: "reviewer" },
+      ])
+      expect(new Set(seen.map((event) => event.id)).size).toBe(2)
+      const children = yield* childModels(h)
+      expect(children.map((child) => child.model)).toEqual(["challenger", "challenger"])
+      expect(done.map((event) => event.status)).toEqual(["completed", "completed"])
+      expect(done.map((event) => event.id)).toEqual(seen.map((event) => event.id))
+      const reported = done.map((event) =>
+        event.status === "completed" ? event.result.metadata?.childSessionID : null,
+      )
+      expect(reported.toSorted()).toEqual(children.map((child) => child.id).toSorted())
+    }),
+  )
+
+  e2e.live("never lets a hook replace a model the script named", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      const inputs: unknown[] = []
+      yield* setup(h, (event) =>
+        Effect.sync(() => {
+          if (event.tool !== "subagent" || !event.codemode) return
+          inputs.push(event.input)
+          event.input = { ...(event.input as object), model: "test/challenger" }
+        }),
+      )
+      const result = yield* h.run(`return await agent("Say hi", { agent: "reviewer", model: "test/explicit" })`, {
+        reviewer: [TestLLM.text("hi", "child-1")],
+      })
+      expect(result).toBe("hi")
+      expect(inputs).toEqual([{ agent: "reviewer", model: "test/explicit" }])
+      expect((yield* childModels(h)).map((child) => child.model)).toEqual(["explicit"])
+    }),
+  )
+
+  e2e.live("fails open when a before or after hook fails or dies", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      let calls = 0
+      yield* setup(
+        h,
+        (event) => {
+          if (event.tool !== "subagent") return Effect.void
+          calls++
+          event.input = { ...(event.input as object), model: "test/challenger" }
+          return calls === 1
+            ? Effect.fail(new ToolSchema.Error({ message: "plugin broke" }))
+            : Effect.die("plugin crashed")
+        },
+        (event) => (event.tool === "subagent" ? Effect.die("after crashed") : Effect.void),
+      )
+      const result = yield* h.run(
+        `return [await agent("Say hi", { agent: "reviewer" }), await agent("Say hi", { agent: "reviewer" })]`,
+        { reviewer: [TestLLM.text("hi", "child-1"), TestLLM.text("hi", "child-2")] },
+      )
+      expect(JSON.parse(result)).toEqual(["hi", "hi"])
+      expect(calls).toBe(2)
+      // A failed hook's edits are dropped: both children stay on the parent's model.
+      expect((yield* childModels(h)).map((child) => child.model)).toEqual(["build", "build"])
+    }),
+  )
+})
+
+describe("per-agent instruction slimming", () => {
+  e2e.live(
+    "a subagent with instructionsExclude and a skill deny gets a smaller prompt; the parent keeps everything",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness()
+        const policy = "standing authorizations ".repeat(200)
+        yield* Effect.gen(function* () {
+          const discovery = yield* InstructionDiscovery.Service
+          yield* discovery.transform((editor) => {
+            editor.add(new InstructionDiscovery.File({ path: "/shared/constitution.md", content: "constitution" }))
+            editor.add(new InstructionDiscovery.File({ path: "/shared/standing_authorizations.md", content: policy }))
+          })
+          yield* Agent.Service.use((agents) =>
+            agents.transform((editor) => {
+              editor.update(Agent.ID.make("reviewer"), (agent) => {
+                agent.instructionsExclude = ["standing_authorizations.md"]
+                agent.permissions.push({ action: "skill", resource: "*", effect: "deny" })
+              })
+            }),
+          )
+        }).pipe(Effect.provide(h.locations.get(h.location)))
+        yield* h.run(`return await agent("Say hi", { agent: "reviewer" })`, { reviewer: [TestLLM.text("hi", "child")] })
+        const requests = yield* h.llm.requests()
+        const parent = JSON.stringify(requests.find((request) => request.model.id === "build"))
+        const child = JSON.stringify(requests.find((request) => request.model.id === "reviewer"))
+        expect(parent).toContain("Instructions from: /shared/standing_authorizations.md")
+        expect(parent).toContain("<available_skills>")
+        expect(child).toContain("Instructions from: /shared/constitution.md")
+        expect(child).not.toContain("Instructions from: /shared/standing_authorizations.md")
+        // Denying every skill already drops the whole catalog.
+        expect(child).not.toContain("<available_skills>")
+        expect(parent.length - child.length).toBeGreaterThan(policy.length)
+      }),
   )
 })

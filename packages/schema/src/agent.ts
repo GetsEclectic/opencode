@@ -40,6 +40,12 @@ export const Info = Schema.Struct({
   hidden: Schema.Boolean,
   color: Color.pipe(optional),
   steps: PositiveInt.pipe(optional),
+  /**
+   * Discovered and configured instruction files this agent does not load, such as root-only policy a read-only
+   * subagent never needs. A pattern without "/" matches the file name, one with "/" the whole path or URL; `*` and
+   * `?` are wildcards.
+   */
+  instructionsExclude: Schema.Array(Schema.String).pipe(optional),
   permissions: Permission.Ruleset,
 })
   .annotate({ identifier: "Agent.Info" })

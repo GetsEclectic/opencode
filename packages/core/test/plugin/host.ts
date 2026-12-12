@@ -517,7 +517,7 @@ function internalMethod(value: IntegrationMethod): Integration.Method {
   return value
 }
 
-function agentInfo(value: Agent.Info) {
+function agentInfo({ instructionsExclude, ...value }: Agent.Info) {
   return {
     ...value,
     model: value.model && { ...value.model },
@@ -526,6 +526,7 @@ function agentInfo(value: Agent.Info) {
       headers: { ...value.request.headers },
       body: { ...value.request.body },
     },
+    ...(instructionsExclude === undefined ? {} : { instructionsExclude: [...instructionsExclude] }),
     permissions: value.permissions.map((permission) => ({ ...permission })),
   }
 }

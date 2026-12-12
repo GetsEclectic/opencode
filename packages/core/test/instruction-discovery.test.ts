@@ -164,6 +164,37 @@ describe("InstructionDiscovery", () => {
     }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([InstructionDiscovery.node, Bus.node])))),
   )
 
+  it.effect("drops only the files an agent excludes, matching names, paths and wildcards", () =>
+    Effect.gen(function* () {
+      const discovery = yield* InstructionDiscovery.Service
+      yield* discovery.transform((editor) => {
+        editor.add(file("/shared/constitution.md", "constitution"))
+        editor.add(file("/shared/user.md", "user ".repeat(100)))
+        editor.add(file("/shared/reference_infra_dell.md", "infra ".repeat(100)))
+        editor.add(file("/home/AGENTS.md", "home"))
+        editor.add(file("/repo/AGENTS.md", "repo"))
+      })
+      const full = (yield* readInitial(yield* discovery.load())).text
+      // No list, or an empty one, loads exactly what an agent without the field gets.
+      expect((yield* readInitial(yield* discovery.load({}))).text).toBe(full)
+      expect((yield* readInitial(yield* discovery.load({ exclude: [] }))).text).toBe(full)
+
+      const slim = (yield* readInitial(yield* discovery.load({ exclude: ["user.md", "reference_*.md"] }))).text
+      expect(slim).not.toContain("Instructions from: /shared/user.md")
+      expect(slim).not.toContain("Instructions from: /shared/reference_infra_dell.md")
+      expect(slim).toContain("Instructions from: /shared/constitution.md")
+      expect(slim).toContain("Instructions from: /repo/AGENTS.md")
+      expect(full.length - slim.length).toBeGreaterThan(1100)
+
+      // A pattern with "/" matches the whole path, so it can keep one AGENTS.md and drop another.
+      const scoped = (yield* readInitial(yield* discovery.load({ exclude: ["/home/*.md", "/shared/*"] }))).text
+      expect(scoped).toBe("Instructions from: /repo/AGENTS.md\nrepo")
+      expect(InstructionDiscovery.excluded("C:\\home\\user.md", ["user.md"])).toBe(true)
+      expect(InstructionDiscovery.excluded("https://example.com/team/user.md", ["*/team/*"])).toBe(true)
+      expect(InstructionDiscovery.excluded("/shared/USER.md", ["user.md"])).toBe(false)
+    }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([InstructionDiscovery.node, Bus.node])))),
+  )
+
   it.effect("renders granular instruction updates", () =>
     Effect.gen(function* () {
       const discovery = yield* InstructionDiscovery.Service

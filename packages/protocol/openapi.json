@@ -19346,6 +19346,12 @@
             "maximum": 9007199254740991,
             "exclusiveMinimum": 0
           },
+          "instructionsExclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "permissions": {
             "$ref": "#/components/schemas/Permission.Ruleset"
           }
@@ -20453,6 +20459,12 @@
             "type": "integer",
             "maximum": 9007199254740991,
             "exclusiveMinimum": 0
+          },
+          "instructions_exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "disabled": {
             "type": "boolean"

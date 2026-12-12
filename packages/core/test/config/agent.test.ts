@@ -428,6 +428,28 @@ permissions: [{ action: edit, resource: "*", effect: deny }]`,
     }),
   )
 
+  it.effect("maps instructions_exclude and leaves every other agent loading all instructions", () =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      const entries = [
+        new Document({
+          type: "document",
+          info: decode({
+            agents: { reviewer: { mode: "subagent", instructions_exclude: ["user.md", "hardware.md"] } },
+          }),
+        }),
+      ]
+      yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agents) })).pipe(
+        Effect.provide(Config.testLayer(entries)),
+      )
+      expect((yield* agents.get(Agent.ID.make("reviewer")))?.instructionsExclude).toEqual(["user.md", "hardware.md"])
+      for (const id of ["build", "plan", "general"]) {
+        const agent = yield* agents.get(Agent.ID.make(id))
+        if (agent) expect(agent.instructionsExclude).toBeUndefined()
+      }
+    }),
+  )
+
   it.effect("removes a built-in agent disabled by configuration", () =>
     Effect.gen(function* () {
       const agents = yield* Agent.Service

@@ -5,7 +5,8 @@ export * as CodeModeAgentsPlugin from "./codemode-agents.js"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Cause, Effect, Exit, Result, type Schema, Scope } from "effect"
+import { Cause, Effect, Exit, Predicate, Result, type Schema, Scope } from "effect"
+import { Tool } from "@opencode/schema/tool"
 import { Agent } from "../../agent.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { CodeModeJob } from "../../codemode/job.js"
@@ -14,6 +15,7 @@ import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
+import { PluginHooks } from "../../plugin/hooks.js"
 import { AbsolutePath } from "../../schema.js"
 import { Session } from "../../session.js"
 import type { SessionMessage } from "../../session/message.js"
@@ -24,7 +26,7 @@ import { SessionStopTree } from "../../session/stop-tree.js"
 import { toSessionError } from "../../session/to-session-error.js"
 import { Skill } from "../../skill.js"
 import { CodeModeWorker } from "./codemode-worker.js"
-import { resolveModelRef } from "./subagent.js"
+import { resolveModelRef, SubagentTool } from "./subagent.js"
 import skillContent from "./codemode-agents.md" with { type: "text" }
 
 /** The tool an agent() child with a schema returns its result through. Only those children see it. */
@@ -61,6 +63,7 @@ export const Plugin = {
     const skills = yield* Skill.Service
     const jobs = yield* Job.Service
     const pluginScope = yield* Effect.scope
+    const hooks = yield* PluginHooks.Service
 
     const expectedOutput = (sessionID: SessionSchema.ID) =>
       sessions.get(sessionID).pipe(
@@ -152,6 +155,85 @@ export const Plugin = {
       )
 
     type Execution = Parameters<CodeModeAgents.Implementation["llm"]>[1]
+    type SpawnInput = { readonly agent?: string; readonly model?: string; readonly label?: string }
+
+    // agent() and agent.start() spawn children outside the tool path, so they fire the same plugin tool hooks a direct
+    // `subagent` call does, marked `codemode: true`. Each spawn is its own call: its id is the child's session id
+    // under the execute call, so several spawns in one script never share a hook call id.
+    const spawnEvent = (execution: Execution, childID: SessionSchema.ID, input: Record<string, unknown>) => ({
+      tool: SubagentTool.name,
+      codemode: true,
+      sessionID: execution.sessionID,
+      agent: execution.agent,
+      messageID: execution.messageID,
+      id: Tool.CallID.make(`${execution.id}:${childID}`),
+      input,
+    })
+
+    const hookInput = (input: SpawnInput) => ({
+      agent: input.agent ?? DEFAULT_AGENT,
+      ...(input.label === undefined ? {} : { description: input.label }),
+      ...(input.model === undefined ? {} : { model: input.model }),
+    })
+
+    // A before hook may only choose the model, and only when the script named none. Any hook failure leaves the spawn
+    // exactly as the script asked: an observer plugin must never break a script.
+    const beforeSpawn = <I extends SpawnInput>(input: I, execution: Execution, childID: SessionSchema.ID) =>
+      Effect.gen(function* () {
+        const event = spawnEvent(execution, childID, hookInput(input))
+        const hooked = yield* hooks.trigger("tool", "execute.before", event).pipe(
+          Effect.map((settled) => settled.input),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("agent() spawn hook failed; spawning unchanged", Cause.pretty(cause)).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        )
+        if (input.model !== undefined || !Predicate.isObject(hooked)) return input
+        const model = hooked.model
+        return typeof model === "string" && model !== "" ? { ...input, model } : input
+      })
+
+    // Reports the spawn's outcome the way a direct `subagent` call does: the child's session id in output and metadata.
+    const afterSpawn = (
+      input: SpawnInput,
+      execution: Execution,
+      childID: SessionSchema.ID,
+      outcome: Exit.Exit<unknown, unknown>,
+    ) => {
+      const base = spawnEvent(execution, childID, hookInput(input))
+      const event: PluginHooks.Domains["tool"]["execute.after"] = Exit.isSuccess(outcome)
+        ? {
+            ...base,
+            status: "completed",
+            result: {
+              output: { sessionID: childID, status: "running" },
+              content: `Started agent ${childID}`,
+              metadata: { sessionID: childID, childSessionID: childID, status: "running" },
+            },
+          }
+        : { ...base, status: "error", error: new Tool.Error({ message: Cause.pretty(outcome.cause) }) }
+      return hooks.trigger("tool", "execute.after", event).pipe(Effect.ignoreCause({ log: "Warn" }))
+    }
+
+    // Runs one spawn between its before and after hooks; an interrupted spawn reports nothing.
+    const hookedSpawn = <I extends SpawnInput, A, E, R>(
+      input: I,
+      execution: Execution,
+      childID: SessionSchema.ID,
+      spawn: (input: I) => Effect.Effect<A, E, R>,
+    ) =>
+      beforeSpawn(input, execution, childID).pipe(
+        Effect.flatMap((hooked) =>
+          spawn(hooked).pipe(
+            Effect.onExit((exit) =>
+              Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                ? Effect.void
+                : afterSpawn(hooked, execution, childID, exit),
+            ),
+          ),
+        ),
+      )
 
     const prepareChild = (
       input: {
@@ -186,9 +268,17 @@ export const Plugin = {
       input: CodeModeAgents.AgentInput,
       execution: Execution,
     ): Effect.fn.Return<CodeModeAgents.AgentData, unknown> {
+      const id = SessionSchema.ID.create()
+      return yield* hookedSpawn(input, execution, id, (hooked) => createAgent(hooked, execution, id))
+    })
+
+    const createAgent = Effect.fnUntraced(function* (
+      input: CodeModeAgents.AgentInput,
+      execution: Execution,
+      id: SessionSchema.ID,
+    ): Effect.fn.Return<CodeModeAgents.AgentData, unknown> {
       const { parent, info, model } = yield* prepareChild(input, execution)
       const output = input.output
-      const id = SessionSchema.ID.create()
       // Stored durably on the child so schema validation and restart handling never depend on process memory.
       // `kind: "agent"` marks a child whose script waits on it durably, and `runID` names the exact run whose wait
       // reconnects to it: a restart keeps it only when that run resumes.
@@ -349,8 +439,16 @@ export const Plugin = {
       input: CodeModeAgents.StartInput,
       execution: Execution,
     ): Effect.fn.Return<CodeModeAgents.Worker, unknown> {
-      const { parent, info, model } = yield* prepareChild(input, execution)
       const id = SessionSchema.ID.create()
+      return yield* hookedSpawn(input, execution, id, (hooked) => createWorker(hooked, execution, id))
+    })
+
+    const createWorker = Effect.fnUntraced(function* (
+      input: CodeModeAgents.StartInput,
+      execution: Execution,
+      id: SessionSchema.ID,
+    ): Effect.fn.Return<CodeModeAgents.Worker, unknown> {
+      const { parent, info, model } = yield* prepareChild(input, execution)
       const markerFor = (output?: CodeModeAgents.Output, closed?: boolean): Record<string, Schema.Json> => ({
         childID: id,
         structured: output !== undefined,

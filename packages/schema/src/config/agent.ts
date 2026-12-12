@@ -21,6 +21,8 @@ export class Info extends Schema.Class<Info>("Config.Agent")({
     optional,
   ),
   steps: PositiveInt.pipe(optional),
+  /** Instruction files this agent skips: a file name, or a path when the pattern has a "/"; `*` and `?` are wildcards. */
+  instructions_exclude: Schema.String.pipe(Schema.Array, optional),
   disabled: Schema.Boolean.pipe(optional),
   permissions: Permission.Ruleset.pipe(optional),
 }) {}
