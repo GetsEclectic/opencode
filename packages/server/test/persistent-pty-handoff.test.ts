@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test"
 import { ServerHandoff } from "@opencode/core/codemode/handoff-signal"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber } from "effect"
+import { TestClock } from "effect/testing"
 import { it } from "../../core/test/lib/effect"
 import { makePersistentPtyHandoff } from "../src/handlers/persistent-pty-handoff"
 
@@ -14,6 +15,7 @@ const make = (
     readonly timeout?: Duration.Input | null
     readonly prepare?: () => Effect.Effect<unknown>
     readonly discard?: () => Effect.Effect<void>
+    readonly ttl?: Duration.Input
   } = {},
 ) =>
   makePersistentPtyHandoff({
@@ -215,6 +217,120 @@ describe("persistent PTY handoff endpoint", () => {
       expect(yield* endpoint.handoff).toEqual({ handoff })
       expect(calls).toBe(2)
       expect(signal.active()).toBe(true)
+    }),
+  )
+
+  it.effect("discards the saved scripts and clears the signal once a successful handoff lapses unused", () =>
+    Effect.gen(function* () {
+      const signal = yield* ServerHandoff.make({ ttl: Duration.seconds(10), now: () => 0 })
+      let discarded = 0
+      const endpoint = yield* make(() => Effect.succeed(handoff), signal, {
+        prepare: () => Effect.succeed(true),
+        discard: () => Effect.sync(() => void (discarded += 1)),
+        ttl: Duration.seconds(10),
+      })
+
+      expect(yield* endpoint.handoff).toEqual({ handoff })
+      yield* TestClock.adjust(Duration.seconds(9))
+      expect(discarded).toBe(0)
+      expect(signal.active()).toBe(true)
+      // The client that asked for the handoff never restarted this server: the saved scripts are released.
+      yield* TestClock.adjust(Duration.seconds(2))
+      expect(discarded).toBe(1)
+      expect(signal.active()).toBe(false)
+    }),
+  )
+
+  it.effect("a lapsed handoff's expiry leaves a newer handoff alone", () =>
+    Effect.gen(function* () {
+      const signal = yield* ServerHandoff.make({ ttl: Duration.seconds(100), now: () => 0 })
+      let discarded = 0
+      const endpoint = yield* make(() => Effect.succeed(handoff), signal, {
+        discard: () => Effect.sync(() => void (discarded += 1)),
+        ttl: Duration.seconds(10),
+      })
+
+      expect(yield* endpoint.handoff).toEqual({ handoff })
+      yield* endpoint.shutdown
+      expect(discarded).toBe(1)
+      yield* TestClock.adjust(Duration.seconds(5))
+      expect(yield* endpoint.handoff).toEqual({ handoff })
+      // The first handoff's lapse finds a newer one in flight and does nothing.
+      yield* TestClock.adjust(Duration.seconds(6))
+      expect(discarded).toBe(1)
+      expect(signal.active()).toBe(true)
+      // The newer handoff's own lapse releases its scripts.
+      yield* TestClock.adjust(Duration.seconds(5))
+      expect(discarded).toBe(2)
+      expect(signal.active()).toBe(false)
+    }),
+  )
+
+  it.effect("a shutdown during the snapshot save waits for it and then discards what it saved", () =>
+    Effect.gen(function* () {
+      const signal = yield* ServerHandoff.make({ ttl: Duration.seconds(10) })
+      const saving = yield* Deferred.make<void>()
+      const written = yield* Deferred.make<void>()
+      // The scripts saved so far, as Code Mode's registry of saved runs would hold them.
+      let saved = 0
+      let ptyCalls = 0
+      const endpoint = yield* make(() => Effect.sync(() => void (ptyCalls += 1)).pipe(Effect.as(handoff)), signal, {
+        // Uninterruptible like a snapshot write: it registers its saved run when the write ends.
+        prepare: () =>
+          Effect.uninterruptible(
+            Deferred.succeed(saving, undefined).pipe(
+              Effect.andThen(Deferred.await(written)),
+              Effect.andThen(Effect.sync(() => void (saved += 1))),
+              Effect.as(true),
+            ),
+          ),
+        discard: () => Effect.sync(() => void (saved = 0)),
+      })
+
+      const request = yield* Effect.forkChild(Effect.exit(endpoint.handoff))
+      yield* Deferred.await(saving)
+      const shutdown = yield* Effect.forkChild(endpoint.shutdown)
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(written, undefined)
+      yield* Fiber.join(shutdown)
+      // The save that was in flight when the client fell back is discarded, not left saved for a server that never comes.
+      expect(saved).toBe(0)
+      expect(signal.active()).toBe(false)
+      // Whichever way the request ended, the shutdown came after it and leaves nothing behind.
+      yield* Fiber.join(request)
+      expect(saved).toBe(0)
+      expect(signal.active()).toBe(false)
+      expect(ptyCalls).toBeLessThanOrEqual(1)
+    }),
+  )
+
+  it.effect("a handoff a shutdown reset while it waited on the daemon fails instead of answering", () =>
+    Effect.gen(function* () {
+      const signal = yield* ServerHandoff.make({ ttl: Duration.seconds(10) })
+      const asked = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      let discarded = 0
+      const endpoint = yield* make(
+        () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(answer)), Effect.as(handoff)),
+        signal,
+        { timeout: null, discard: () => Effect.sync(() => void (discarded += 1)) },
+      )
+
+      const request = yield* Effect.forkChild(Effect.exit(endpoint.handoff))
+      yield* Deferred.await(asked)
+      yield* endpoint.shutdown
+      expect(discarded).toBe(1)
+      yield* Deferred.succeed(answer, undefined)
+      const exit = yield* Fiber.join(request)
+      // The client already fell back, so no ticket goes out for a handoff whose scripts were discarded.
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("handoff was reset")
+      expect(signal.active()).toBe(false)
+      // Its own failure finds the handoff already reset and discards nothing twice.
+      expect(discarded).toBe(1)
+      // Nor does its lapse arm: a later expiry has nothing to reset.
+      yield* TestClock.adjust(ServerHandoff.TTL)
+      expect(discarded).toBe(1)
     }),
   )
 })

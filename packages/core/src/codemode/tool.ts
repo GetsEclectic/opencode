@@ -267,6 +267,11 @@ type LiveRun = {
   readonly full: boolean
   /** Cancels this run through the execute call's own path, after it leaves this process. */
   readonly cancel: Effect.Effect<void>
+  /**
+   * Stops the durable work recorded in this state, as discarding its snapshot would. A suspend whose snapshot write
+   * failed uses it: the run left this process with no snapshot, so nothing else can find that work again.
+   */
+  readonly cancelWork: (state: RunState) => Effect.Effect<void>
   readonly program: CodeMode.Program<RunServices, unknown>
   // Undefined once the run was suspended.
   readonly fiber: Fiber.Fiber<Settled | undefined, Error>
@@ -464,9 +469,9 @@ export const discard = (input: {
 /**
  * Saves a running execute call to the snapshot store and ends it here without cancelling its work, so a later `wait`
  * resumes it. Fails, leaving the run running, while it is in a host call that can't be detached or holds a fetch
- * response whose body is still live. A failed snapshot write (`TooLargeError`/`WriteError`) also stops the run, and
- * reports false: nothing was saved, so its call cancels it like any other unsaved run. False when the run isn't in this
- * process or already ended.
+ * response whose body is still live. A failed snapshot write (`TooLargeError`/`WriteError`) also stops the run and
+ * cancels the durable work its calls had in flight, and reports false: nothing was saved, so nothing is left for a later
+ * wait or cancel to find. False when the run isn't in this process or already ended.
  */
 export const suspend: (
   runID: string,
@@ -497,20 +502,26 @@ export const suspend: (
       run.saving = saving
       const outcome = yield* program.suspend()
       if (outcome.ok !== "suspended") return false
+      const state = run.state()
       const written = yield* Effect.exit(
-        store.write(
-          runID,
-          {
-            fingerprint: version,
+        Effect.suspend(() =>
+          store.write(
             runID,
-            sessionID: run.sessionID,
-            state: Schema.encodeSync(RunState)(run.state()) as Schema.Json,
-          },
-          CodeMode.toBytes(outcome.state),
+            {
+              fingerprint: version,
+              runID,
+              sessionID: run.sessionID,
+              state: Schema.encodeSync(RunState)(state) as Schema.Json,
+            },
+            CodeMode.toBytes(outcome.state),
+          ),
         ),
       )
       const saved = Exit.isSuccess(written)
       if (saved) runs.set(runID, { status: "saved", sessionID: run.sessionID, cancel: run.cancel })
+      // The suspend detached the run's durable calls. With no snapshot and no live entry, a later cancel could not
+      // find them, so stop that work now, before a waiter learns the save failed.
+      else yield* run.cancelWork(state).pipe(Effect.ignoreCause)
       forget(runID, run)
       yield* Deferred.succeed(saving, undefined)
       return saved
@@ -813,6 +824,7 @@ export const create = (
         sessionID: context.sessionID,
         full: mode.full,
         cancel: discard({ runID, context, tools: inventory.tools, durable }),
+        cancelWork: (state) => cancelSaved(state, context),
         program: run,
         fiber: yield* Effect.forkDetach(settled),
         state,
