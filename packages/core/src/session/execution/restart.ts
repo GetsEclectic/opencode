@@ -575,11 +575,13 @@ export const layer = (options?: Options) =>
         notices: Notices,
       ) {
         yield* discardCodeModeRun(session, recovery.sessionID, background.id, call)
-        // A running job this boot cannot resume has no execution left to report it, so its interruption notice wakes
-        // an idle non-worker like the job's own delivery would. A worker is never revived, and with the flag off the
-        // notice stays admit-only for every background tool.
+        // A job this boot cannot resume has no execution left to report it, so its notice wakes an idle non-worker
+        // like the job's own delivery would. That includes a row that settled as completed or error while the server
+        // was stopping: the script returned when shutdown killed its shells, but the process exited before its live
+        // delivery could wake the owner. A cancelled row came from a caller cancel and stays admit-only, a worker is
+        // never revived, and with the flag off the notice stays admit-only for every background tool.
         const resume =
-          background.status === "running" &&
+          background.status !== "cancelled" &&
           session !== undefined &&
           !CodeModeAgents.isWorkerSession(session) &&
           (yield* fullCodemode(session.id))

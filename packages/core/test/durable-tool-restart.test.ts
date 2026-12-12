@@ -844,7 +844,8 @@ describe("Code Mode scripts across a graceful restart", () => {
     db: Database.Interface["db"],
     sessionID: Session.ID,
     jobID: string,
-    status: "running" | "cancelled" = "running",
+    status: "running" | "completed" | "error" | "cancelled" = "running",
+    result: { readonly output?: string; readonly error?: string } = {},
   ) =>
     db
       .insert(JobTable)
@@ -856,8 +857,8 @@ describe("Code Mode scripts across a graceful restart", () => {
         kind: "codemode",
         title: "Code Mode script",
         status,
-        output: null,
-        error: null,
+        output: result.output ?? null,
+        error: result.error ?? null,
         recovery: { kind: "codemode", sessionID, jobID },
       })
       .run()
@@ -1329,6 +1330,102 @@ describe("Code Mode scripts across a graceful restart", () => {
         text: expect.stringContaining("Interrupted by server restart."),
         metadata: { jobID: runID, state: "cancelled" },
       })
+    }),
+  )
+
+  // A stop kills a background script's shells, so the script returns or throws and its row settles as completed or error
+  // just before the process exits, too late for its live delivery to wake the owner. The restart sweep's notice is
+  // then the only thing that can wake an idle owner, which would otherwise never report back (a subagent to its parent).
+  const bootIdleSettled = (
+    status: "completed" | "error" | "cancelled",
+    result: { readonly output?: string; readonly error?: string },
+    worker = false,
+  ) =>
+    Effect.gen(function* () {
+      const built = yield* world
+      const gate = yield* Deferred.make<void>()
+      const { tool, session, calls } = yield* bootScript(built, gate, undefined, undefined, worker)
+      const runID = calls[0]!.runID
+      if (worker) {
+        // A live handle keeps recovery from classifying the worker as a dead tree, so its job is recovered normally.
+        CodeModeAgents.openWorker(session.id)
+        yield* Effect.addFinalizer(() => Effect.sync(() => CodeModeAgents.releaseWorker(session.id)))
+      }
+      // The turn ended before the stop, so no claim is left for the restart sweep to resume.
+      yield* built.db
+        .update(SessionTable)
+        .set({ time_suspended: null })
+        .where(eq(SessionTable.id, session.id))
+        .run()
+        .pipe(Effect.orDie)
+      yield* insertRecoveryRow(built.db, session.id, runID, status, result)
+      const { app, sessions } = yield* bootNext(built, session, tool)
+      yield* Context.get(app, SessionRestart.Service).resumeSuspendedSessions
+      return { built, session, runID, sessions, tool }
+    })
+
+  const inboxRows = (db: Database.Interface["db"], sessionID: Session.ID) =>
+    db
+      .select({ id: SessionInboxTable.id })
+      .from(SessionInboxTable)
+      .where(eq(SessionInboxTable.session_id, sessionID))
+      .all()
+      .pipe(Effect.orDie)
+
+  it.live("wakes an idle session for a codemode job that completed as the server stopped", () =>
+    Effect.gen(function* () {
+      const { built, session, runID, sessions, tool } = yield* bootIdleSettled("completed", { output: "all done" })
+
+      yield* waitFor(() => Effect.map(codeModeNotices(sessions, session.id), (notices) => notices.length > 0))
+      yield* waitNoJobRow(built.db, runID)
+      const notices = yield* codeModeNotices(sessions, session.id)
+      expect(notices).toHaveLength(1)
+      expect(notices[0]).toMatchObject({
+        text: expect.stringContaining("all done"),
+        metadata: { jobID: runID, state: "completed" },
+      })
+      // The woken turn took the notice, so nothing is left waiting in the inbox.
+      yield* sessions.wait(session.id)
+      expect(yield* inboxRows(built.db, session.id)).toHaveLength(0)
+      // A settled job is never resumed.
+      expect(tool.waits).toHaveLength(1)
+    }),
+  )
+
+  it.live("wakes an idle session for a codemode job that failed as the server stopped", () =>
+    Effect.gen(function* () {
+      const { built, session, runID, sessions, tool } = yield* bootIdleSettled("error", { error: "Command killed" })
+
+      yield* waitFor(() => Effect.map(codeModeNotices(sessions, session.id), (notices) => notices.length > 0))
+      yield* waitNoJobRow(built.db, runID)
+      const notices = yield* codeModeNotices(sessions, session.id)
+      expect(notices).toHaveLength(1)
+      expect(notices[0]).toMatchObject({
+        text: expect.stringContaining("Command killed"),
+        metadata: { jobID: runID, state: "error" },
+      })
+      expect(tool.waits).toHaveLength(1)
+    }),
+  )
+
+  it.live("does not wake an idle session for a codemode job the user cancelled", () =>
+    Effect.gen(function* () {
+      const { built, session, sessions } = yield* bootIdleSettled("cancelled", {})
+      yield* sessions.wait(session.id)
+
+      expect(yield* codeModeNotices(sessions, session.id)).toHaveLength(0)
+      // The notice is admitted for the session's next turn to pick up.
+      expect(yield* inboxRows(built.db, session.id)).toHaveLength(1)
+    }),
+  )
+
+  it.live("does not wake a worker session for a codemode job that completed as the server stopped", () =>
+    Effect.gen(function* () {
+      const { built, session, sessions } = yield* bootIdleSettled("completed", { output: "all done" }, true)
+      yield* sessions.wait(session.id)
+
+      expect(yield* codeModeNotices(sessions, session.id)).toHaveLength(0)
+      expect(yield* inboxRows(built.db, session.id)).toHaveLength(1)
     }),
   )
 
