@@ -28,6 +28,8 @@ export interface Interface {
   readonly load: (
     cwd: SessionCwd.Resolved | undefined,
     sessionID?: SessionSchema.ID,
+    /** `exclude` drops the files an agent opted out of; see `InstructionDiscovery.excluded`. */
+    options?: { readonly exclude?: ReadonlyArray<string> },
   ) => Effect.Effect<Instructions.List>
 }
 
@@ -76,7 +78,7 @@ const layer = Layer.effect(
         (containsDirectory(location.project.directory, cwd.absolute) &&
           containsDirectory(cwd.absolute, location.directory)))
 
-    const read = (cwd: SessionCwd.Resolved, sessionID: SessionSchema.ID | undefined) =>
+    const read = (cwd: SessionCwd.Resolved, sessionID: SessionSchema.ID | undefined, exclude: ReadonlyArray<string>) =>
       Effect.gen(function* () {
         const stop =
           !environment.local &&
@@ -95,14 +97,19 @@ const layer = Layer.effect(
         // was loaded yet, keep any successfully read ancestor files or return `removed` so an offline
         // or flaky environment never blocks the first step.
         if (discovered.unavailable && (yield* hasStoredInstructions(sessionID))) return Instructions.unavailable
-        if (discovered.files.length === 0) return Instructions.removed
-        return discovered.files.length === 1 ? discovered.files[0] : discovered.files
+        const files =
+          exclude.length === 0
+            ? discovered.files
+            : discovered.files.filter((file) => !InstructionDiscovery.excluded(file.path, exclude))
+        if (files.length === 0) return Instructions.removed
+        return files.length === 1 ? files[0] : files
       })
 
     return Service.of({
       load: Effect.fn("SessionCwdInstructions.load")(function* (
         cwd: SessionCwd.Resolved | undefined,
         sessionID?: SessionSchema.ID,
+        options?: { readonly exclude?: ReadonlyArray<string> },
       ) {
         const effective = cwd ?? (environment.local ? undefined : { absolute: location.directory, environment })
         if (!effective || !discovery.project || coveredByDiscovery(effective) || !effective.environment.available)
@@ -114,7 +121,7 @@ const layer = Layer.effect(
               Effect.map((stored) => (stored ? Instructions.unavailable : Instructions.removed)),
             ),
           )
-        return source(read(effective, sessionID))
+        return source(read(effective, sessionID, options?.exclude ?? []))
       }),
     })
   }),

@@ -135,7 +135,10 @@ export const node = configured()
 export function excluded(filepath: string, patterns: ReadonlyArray<string>) {
   const normalized = filepath.replaceAll("\\", "/")
   const name = normalized.slice(normalized.lastIndexOf("/") + 1)
-  return patterns.some((pattern) => Wildcard.match(pattern.includes("/") ? normalized : name, pattern, false))
+  return patterns.some((pattern) => {
+    const normPattern = pattern.replaceAll("\\", "/")
+    return Wildcard.match(normPattern.includes("/") ? normalized : name, normPattern, false)
+  })
 }
 
 // CLAUDE.md stands in for AGENTS.md in a directory that has none.

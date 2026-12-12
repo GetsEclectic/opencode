@@ -95,13 +95,17 @@ const nestedLocation = testEffect(
 )
 
 /** What a step sees: the built-in environment block plus the working directory's instructions. */
-const load = (cwd: SessionCwd.Resolved | undefined, sessionID?: SessionSchema.ID) =>
+const load = (
+  cwd: SessionCwd.Resolved | undefined,
+  sessionID?: SessionSchema.ID,
+  options?: { readonly exclude?: ReadonlyArray<string> },
+) =>
   Effect.gen(function* () {
     const builtins = yield* InstructionBuiltIns.Service
     const env = yield* Environment.Service
     const instructions = yield* SessionCwdInstructions.Service
     const environment = yield* builtins.load({ cwd: cwd && SessionCwd.describe(cwd, env.id) })
-    return Instructions.combine([environment, yield* instructions.load(cwd, sessionID)])
+    return Instructions.combine([environment, yield* instructions.load(cwd, sessionID, options)])
   })
 
 describe("SessionCwdInstructions", () => {
@@ -153,6 +157,22 @@ describe("SessionCwdInstructions", () => {
         ].join("\n"),
       )
       expect(loaded.text).toContain("Instructions from: gpu:/work/app/AGENTS.md\nUse pnpm.")
+    }),
+  )
+
+  it.effect("drops cwd instruction files the agent excludes", () =>
+    Effect.gen(function* () {
+      const gpu = machine("gpu")
+      yield* gpu.files.mkdir("/work/app")
+      yield* gpu.files.write("/work/app/AGENTS.md", bytes("Use pnpm."))
+
+      const excluded = yield* readInitial(yield* load(at(gpu, "/work/app"), undefined, { exclude: ["AGENTS.md"] }))
+      expect(excluded.values["core/cwd-instructions"]).toBeUndefined()
+      expect(excluded.text).not.toContain("Use pnpm.")
+      expect(excluded.text).toContain("  Working directory: gpu:/work/app")
+
+      const kept = yield* readInitial(yield* load(at(gpu, "/work/app"), undefined, { exclude: ["user.md"] }))
+      expect(kept.text).toContain("Instructions from: gpu:/work/app/AGENTS.md\nUse pnpm.")
     }),
   )
 

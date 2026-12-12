@@ -12,6 +12,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
+import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Permission } from "@opencode/core/permission"
 import { AgentPlugin } from "@opencode/core/plugin/agent"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -447,6 +448,33 @@ permissions: [{ action: edit, resource: "*", effect: deny }]`,
         const agent = yield* agents.get(Agent.ID.make(id))
         if (agent) expect(agent.instructionsExclude).toBeUndefined()
       }
+    }),
+  )
+
+  it.effect("expands home-relative instructions_exclude patterns like instruction paths", () =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      const entries = [
+        new Document({
+          type: "document",
+          info: decode({
+            agents: {
+              reviewer: {
+                mode: "subagent",
+                instructions_exclude: ["~/.config/opencode/AGENTS.md", "$HOME/notes/*.md", "user.md"],
+              },
+            },
+          }),
+        }),
+      ]
+      yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agents) })).pipe(
+        Effect.provide(Config.testLayer(entries)),
+        Effect.provideService(Global.Service, Global.Service.of({ ...Global.make(), home: "/home/test" })),
+      )
+      const exclude = (yield* agents.get(Agent.ID.make("reviewer")))?.instructionsExclude ?? []
+      expect(exclude).toEqual(["/home/test/.config/opencode/AGENTS.md", "/home/test/notes/*.md", "user.md"])
+      expect(InstructionDiscovery.excluded("/home/test/.config/opencode/AGENTS.md", exclude)).toBe(true)
+      expect(InstructionDiscovery.excluded("/repo/AGENTS.md", exclude)).toBe(false)
     }),
   )
 

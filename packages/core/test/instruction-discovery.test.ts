@@ -192,6 +192,9 @@ describe("InstructionDiscovery", () => {
       expect(InstructionDiscovery.excluded("C:\\home\\user.md", ["user.md"])).toBe(true)
       expect(InstructionDiscovery.excluded("https://example.com/team/user.md", ["*/team/*"])).toBe(true)
       expect(InstructionDiscovery.excluded("/shared/USER.md", ["user.md"])).toBe(false)
+      // Backslash patterns are paths, not file names: they match the full normalized path.
+      expect(InstructionDiscovery.excluded("C:\\home\\user.md", ["C:\\home\\user.md"])).toBe(true)
+      expect(InstructionDiscovery.excluded("C:\\other\\user.md", ["C:\\home\\user.md"])).toBe(false)
     }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([InstructionDiscovery.node, Bus.node])))),
   )
 

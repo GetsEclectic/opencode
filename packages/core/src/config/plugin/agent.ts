@@ -98,7 +98,8 @@ export const Plugin = define({
             if (item.hidden !== undefined) agent.hidden = item.hidden
             if (item.color !== undefined) agent.color = item.color
             if (item.steps !== undefined) agent.steps = item.steps
-            if (item.instructions_exclude !== undefined) agent.instructionsExclude = [...item.instructions_exclude]
+            if (item.instructions_exclude !== undefined)
+              agent.instructionsExclude = item.instructions_exclude.map((pattern) => expandHome(pattern, global.home))
             if (item.permissions !== undefined) {
               agent.permissions.push(...expandPermissions(item.permissions, global.home))
             }
