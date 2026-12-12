@@ -9,6 +9,7 @@ import type {
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
+import { Effect } from "effect"
 import { Provider } from "@opencode/schema/provider"
 import { AntigravityACP } from "../antigravity/acp.js"
 import type { AntigravitySession } from "../antigravity/session.js"
@@ -57,7 +58,17 @@ export interface Dependencies {
     onUpdate: (update: AntigravityACP.Update) => void,
     signal: AbortSignal,
   ) => Promise<AntigravityACP.Turn>
+  /** Where a warning goes, such as an over-cap system prompt trim. Defaults to Effect's logger. */
+  readonly warn?: Warn
 }
+
+/** A structured warning sink, so the caller decides which logger hears it. */
+export type Warn = (message: string, fields: Record<string, unknown>) => void
+
+const defaultWarn: Warn = (message, fields) => Effect.runSync(Effect.logWarning(message, fields))
+
+/** Logged when the appended guidance exceeds `MAX_SYSTEM_APPEND_BYTES` and blocks are cut to fit. */
+export const SYSTEM_APPEND_TRIM_WARNING = "Antigravity: system prompt append over cap, trimmed"
 
 export class Model implements LanguageModelV3 {
   readonly specificationVersion = "v3"
@@ -93,7 +104,9 @@ export class Model implements LanguageModelV3 {
         : []
     const role = typeof settings?.[AGENT_OPTION] === "string" ? settings[AGENT_OPTION] : undefined
     const instructions = readInstructions(settings?.[INSTRUCTIONS_OPTION])
-    const systemPromptAppend = primary ? buildSystemPromptAppend(offered, role, instructions) : undefined
+    const systemPromptAppend = primary
+      ? buildSystemPromptAppend(offered, role, instructions, this.dependencies.warn)
+      : undefined
     const request: AntigravitySession.Request = {
       sessionID,
       agent: headers[AGENT_HEADER],
@@ -582,16 +595,19 @@ export function makeRenderer(
  * instructions, in that order. When it exceeds `MAX_SYSTEM_APPEND_BYTES`, bytes go first to the runtime note, the
  * role and the user's own instructions, then to other guidance such as Code Mode, and last to the skill catalog. A
  * block that does not fit keeps its head, so the start of the user's instructions (their AGENTS.md) always survives.
+ * Any such cut is reported through `warn` with the input size, the cap and the keys of the trimmed and dropped blocks.
  */
 export function buildSystemPromptAppend(
   tools: readonly AntigravityACP.OpenCodeTool[],
   role?: string,
   instructions?: string | readonly InstructionEntry[],
+  warn: Warn = defaultWarn,
 ): string | undefined {
-  const blocks: Array<{ readonly text: string; readonly tier: number }> = []
+  const blocks: Array<{ readonly key: string; readonly text: string; readonly tier: number }> = []
   if (tools.length > 0) {
     const names = tools.map((tool) => AntigravityACP.shortToolName(tool.name))
     blocks.push({
+      key: "runtime",
       tier: 0,
       text: [
         "<runtime_info>You are running inside OpenCode. Mention this only when asked.</runtime_info>",
@@ -601,17 +617,20 @@ export function buildSystemPromptAppend(
     })
   }
   if (role && role.trim().length > 0) {
-    blocks.push({ tier: 0, text: `# Agent role (from OpenCode)\n${role.trim()}` })
+    blocks.push({ key: "role", tier: 0, text: `# Agent role (from OpenCode)\n${role.trim()}` })
   }
   const entries: readonly InstructionEntry[] =
     typeof instructions === "string" ? [{ key: "core/instructions", text: instructions }] : (instructions ?? [])
   for (const entry of entries) {
     const text = entry.text.trim()
-    if (text.length > 0) blocks.push({ tier: instructionTier(entry.key), text })
+    if (text.length > 0) blocks.push({ key: entry.key, tier: instructionTier(entry.key), text })
   }
   if (blocks.length === 0) return undefined
   const joined = blocks.map((block) => block.text).join("\n\n")
-  if (utf8Bytes(joined) <= MAX_SYSTEM_APPEND_BYTES) return joined
+  const bytes = utf8Bytes(joined)
+  if (bytes <= MAX_SYSTEM_APPEND_BYTES) return joined
+  const trimmed: string[] = []
+  const dropped: string[] = []
   const separatorBytes = utf8Bytes("\n\n")
   const fitted = new Map<number, string>()
   let left = MAX_SYSTEM_APPEND_BYTES
@@ -625,16 +644,28 @@ export function buildSystemPromptAppend(
         left = room - utf8Bytes(block.text)
         return
       }
-      if (room < MIN_PARTIAL_BYTES) return
+      if (room < MIN_PARTIAL_BYTES) {
+        dropped.push(block.key)
+        return
+      }
       const head = trimHead(block.text, room)
       fitted.set(index, head)
+      trimmed.push(block.key)
       left = room - utf8Bytes(head)
     })
   }
-  return [...fitted.entries()]
+  const result = [...fitted.entries()]
     .sort((a, b) => a[0] - b[0])
     .map((item) => item[1])
     .join("\n\n")
+  warn(SYSTEM_APPEND_TRIM_WARNING, {
+    bytes,
+    cap: MAX_SYSTEM_APPEND_BYTES,
+    fittedBytes: utf8Bytes(result),
+    trimmed,
+    dropped,
+  })
+  return result
 }
 
 function instructionTier(key: string): number {

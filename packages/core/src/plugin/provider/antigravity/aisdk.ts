@@ -10,6 +10,9 @@ export const register = Effect.fn("AntigravityAISDK.register")(function* (
   ctx: Context,
   session: AntigravitySession.Interface,
 ) {
+  // Route language-model warnings (such as an over-cap system prompt trim) through OpenCode's own logger.
+  const runFork = Effect.runForkWith(yield* Effect.context())
+  const warn: AntigravityLanguageModel.Warn = (message, fields) => void runFork(Effect.logWarning(message, fields))
   yield* ctx.aisdk.hook(
     "sdk",
     (evt) =>
@@ -19,6 +22,7 @@ export const register = Effect.fn("AntigravityAISDK.register")(function* (
           languageModel: (modelID: string) =>
             new AntigravityLanguageModel.Model(modelID, {
               run: session.run,
+              warn,
             }),
         }
       }),

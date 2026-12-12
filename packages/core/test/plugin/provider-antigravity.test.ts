@@ -1596,6 +1596,91 @@ describe("AntigravitySession", () => {
     }),
   )
 
+  it.effect("warns with the byte count, the cap and the cut block keys when over the cap", () =>
+    Effect.sync(() => {
+      const warnings: Array<{ message: string; fields: Record<string, unknown> }> = []
+      const entries = [
+        { key: "core/codemode", text: `CODEMODE_START ${"c".repeat(20_000)} CODEMODE_END` },
+        { key: "core/skill-guidance", text: `SKILLS_START ${"s".repeat(40_000)} SKILLS_END` },
+        { key: "core/instructions", text: `AGENTS_START ${"a".repeat(120_000)} AGENTS_END` },
+      ]
+      const prompt =
+        AntigravityLanguageModel.buildSystemPromptAppend(appendTools, "You review code.", entries, (message, fields) =>
+          warnings.push({ message, fields }),
+        ) ?? ""
+      const role = "# Agent role (from OpenCode)\nYou review code."
+      const runtime = prompt.slice(0, prompt.indexOf(role) - 2)
+      const bytes = [runtime, role, ...entries.map((entry) => entry.text)].reduce(
+        (total, text, index) => total + utf8(text) + (index > 0 ? 2 : 0),
+        0,
+      )
+      expect(warnings).toEqual([
+        {
+          message: AntigravityLanguageModel.SYSTEM_APPEND_TRIM_WARNING,
+          fields: {
+            bytes,
+            cap: 128_000,
+            fittedBytes: utf8(prompt),
+            trimmed: ["core/codemode"],
+            dropped: ["core/skill-guidance"],
+          },
+        },
+      ])
+      expect(bytes).toBeGreaterThan(128_000)
+      expect(prompt).toContain(entries[2].text)
+      expect(prompt).toContain("CODEMODE_START")
+      expect(prompt).not.toContain("CODEMODE_END")
+      expect(prompt).not.toContain("SKILLS_START")
+    }),
+  )
+
+  it.effect("does not warn under the cap", () =>
+    Effect.sync(() => {
+      const warnings: unknown[] = []
+      const entries = [
+        { key: "core/codemode", text: `CODEMODE_START ${"c".repeat(10_000)} CODEMODE_END` },
+        { key: "core/skill-guidance", text: `SKILLS_START ${"s".repeat(40_000)} SKILLS_END` },
+        { key: "core/instructions", text: `AGENTS_START ${"a".repeat(50_000)} AGENTS_END` },
+      ]
+      const prompt =
+        AntigravityLanguageModel.buildSystemPromptAppend(appendTools, "You review code.", entries, (...args) =>
+          warnings.push(args),
+        ) ?? ""
+      expect(utf8(prompt)).toBeLessThanOrEqual(128_000)
+      for (const entry of entries) expect(prompt).toContain(entry.text)
+      expect(warnings).toEqual([])
+    }),
+  )
+
+  it.effect("passes the model's warn dependency to the trim", () =>
+    Effect.promise(async () => {
+      const warnings: Array<Record<string, unknown>> = []
+      const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+        run: async () => ({ stopReason: "end_turn", usage: undefined, context: undefined }),
+        warn: (_message, fields) => warnings.push(fields),
+      })
+      const result = await model.doStream({
+        headers: {
+          [AntigravityLanguageModel.SESSION_HEADER]: "ses_trim",
+          [AntigravityLanguageModel.KIND_HEADER]: "primary",
+        },
+        providerOptions: {
+          [Provider.ID.antigravity]: {
+            [AntigravityLanguageModel.INSTRUCTIONS_OPTION]: [
+              { key: "core/instructions", text: `AGENTS_START ${"a".repeat(200_000)}` },
+            ],
+          },
+        },
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      } as Parameters<AntigravityLanguageModel.Model["doStream"]>[0])
+      const reader = result.stream.getReader()
+      while (!(await reader.read()).done) {}
+      expect(warnings.length).toBe(1)
+      expect(warnings[0]?.trimmed).toEqual(["core/instructions"])
+      expect(warnings[0]?.cap).toBe(128_000)
+    }),
+  )
+
   it.effect("stays within the budget for multi-byte text", () =>
     Effect.sync(() => {
       const prompt =
