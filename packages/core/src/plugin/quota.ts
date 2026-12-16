@@ -1,11 +1,14 @@
 export * as QuotaPlugin from "./quota.js"
 
 import { define, type Context } from "@opencode/plugin/effect/plugin"
+import type { SessionHooks } from "@opencode/plugin/effect/session"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { Quota } from "@opencode/schema/quota"
 import { Clock, Duration, Effect, Option, Schema, Semaphore, Stream } from "effect"
 import { eq, sql } from "drizzle-orm"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
-import { readFile } from "node:fs/promises"
+import { appendFile, mkdir, readFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Credential } from "../credential.js"
@@ -18,6 +21,7 @@ import { which } from "../util/which.js"
 import type { PluginInternal } from "./internal.js"
 import { ClaudeProvider } from "./provider/claude-agent/provider.js"
 import { activeCredential } from "./provider/credential-settings.js"
+import { GOOGLE_MESSAGE_HEADER } from "./provider/google-ai-plan.js"
 
 const CACHE_TTL_MS = 30_000
 const PROVIDER_TIMEOUT = Duration.seconds(8)
@@ -53,6 +57,31 @@ export interface IO {
   readonly readGoogleAIPlanUsage?: (now: number) => Effect.Effect<GoogleAIPlanUsage | undefined>
   /** When the stored credential was created, i.e. the sign-in time; by default read from the credential table. */
   readonly readCredentialCreatedAt?: (credentialID: string) => Effect.Effect<number | undefined>
+  /** Records a session moved off the Google AI plan; by default appended to the Gemini failover JSONL ledger. */
+  readonly appendFailoverRow?: (row: GoogleFailoverRow) => Promise<void>
+}
+
+/** One session moved from the Google AI plan to Antigravity, in the shape of the gemini-failover plugin's ledger rows. */
+export interface GoogleFailoverRow {
+  readonly ts: string
+  readonly from: string
+  readonly to: string
+  readonly reason: "plan-limit"
+  readonly resets_at: number | null
+  readonly session_id: string
+  readonly agent: string
+  readonly source: "session-retry"
+  readonly limit_source: string
+  readonly google_message: string | null
+}
+
+// The ledger the gemini-failover plugin writes for subagent spawns, or the file OPENCODE_GEMINI_FAILOVER_LEDGER names.
+// The default directory is not created: where it is missing the append fails and is only logged.
+async function appendFailoverLedger(row: GoogleFailoverRow) {
+  const configured = process.env.OPENCODE_GEMINI_FAILOVER_LEDGER
+  const file = configured || path.join(os.homedir(), ".local", "state", "cccb", "ledgers", "gemini_failover.jsonl")
+  if (configured) await mkdir(path.dirname(file), { recursive: true })
+  await appendFile(file, `${JSON.stringify(row)}\n`, "utf8")
 }
 
 const ClaudeCredentialFile = Schema.fromJsonString(
@@ -244,6 +273,7 @@ export const make = (io: IO = real) =>
         createdAt:
           io.readCredentialCreatedAt ?? (database ? (id) => readCredentialCreatedAtFromDb(database, id) : undefined),
         burst: {},
+        streak: {},
       }
 
       const collect = Effect.fn("QuotaPlugin.collect")(function* () {
@@ -368,6 +398,18 @@ export const make = (io: IO = real) =>
               return changed ? refreshAndEmit : Effect.void
             }),
             Effect.catchCause((cause) => Effect.logWarning("failed to observe Google AI plan response", { cause })),
+          ),
+        { providerID: GOOGLE_AI_PLAN_ID },
+      )
+      // A running session doesn't pass the spawn-time failover, so while the plan's limit is up its retry moves it to
+      // the same model and variant on Antigravity instead of retrying the plan until the limit lifts.
+      yield* ctx.session.hook(
+        "retry",
+        (event) =>
+          failoverGoogleAIPlanSession(ctx, google, event, io.appendFailoverRow ?? appendFailoverLedger).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("failed to move a session off the Google AI plan", { cause }),
+            ),
           ),
         { providerID: GOOGLE_AI_PLAN_ID },
       )
@@ -999,6 +1041,14 @@ const DAY_MS = 86_400_000
 const GOOGLE_RECONNECT_MS = 7 * DAY_MS
 const GOOGLE_BURST_DEFAULT_SECONDS = 15
 const GOOGLE_BURST_MAX_SECONDS = 120
+// 2026-12-16: the plan answered every request with a 429 for over 15 minutes, worded as neither a daily nor a
+// per-minute limit. Only 429s for this long, with no success between, is treated as the plan's limit.
+export const GOOGLE_SUSTAINED_MS = 3 * 60_000
+// How long a sustained-429 limit holds when Google gives no longer wait. The next success clears it sooner.
+export const GOOGLE_SUSTAINED_HOLD_MS = 30 * 60_000
+// A pause longer than this between 429s starts a new streak.
+const GOOGLE_STREAK_GAP_MS = 5 * 60_000
+const FALLBACK_PROVIDER_ID = "antigravity"
 
 interface GoogleAIPlanSources {
   readonly storage: Context["storage"]
@@ -1007,13 +1057,18 @@ interface GoogleAIPlanSources {
   readonly createdAt: ((credentialID: string) => Effect.Effect<number | undefined>) | undefined
   /** The 1-minute burst limit lasts seconds, so it is kept in memory only. */
   readonly burst: { until?: number }
+  /** The run of 429s since the last success: when it started and when the last one came. */
+  readonly streak: { firstAt?: number; lastAt?: number }
 }
 
 const GoogleLimitHit = Schema.Struct({
   limitedAt: Schema.Finite,
   resetsAt: Schema.optional(Schema.Finite),
   modelID: Schema.optional(Schema.String),
+  /** Google's own message, before GoogleAIPlanPlugin's rewrite, up to 300 characters. */
   message: Schema.optional(Schema.String),
+  /** "sustained-429" when inferred from a run of 429s rather than read from Google's wording. */
+  source: Schema.optional(Schema.String),
   monthRequests: Schema.Finite,
   monthTokens: Schema.Finite,
   dayRequests: Schema.Finite,
@@ -1155,6 +1210,10 @@ export function googleAIPlanEntry(input: {
       }`,
     )
   }
+  if (active && (active.resetsAt === undefined || active.resetsAt > input.now) && active.message) {
+    const why = active.source === GOOGLE_SUSTAINED_SOURCE ? "Only 429s for 3m+" : "Limit hit"
+    lines.push(`${why} · Google said: ${active.message}`)
+  }
   return summarizeGroups(input.providerID, input.name, [
     {
       id: "ultra",
@@ -1216,6 +1275,8 @@ const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanRe
   if (input.status >= 200 && input.status < 300) {
     const hadBurst = google.burst.until !== undefined
     google.burst.until = undefined
+    google.streak.firstAt = undefined
+    google.streak.lastAt = undefined
     const state = yield* readGoogleAIPlanState(google.storage)
     const active = state.activeLimit
     const clears =
@@ -1235,23 +1296,47 @@ const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanRe
       .catch(() => ""),
   )
   const message = googleErrorMessage(text)
+  // GoogleAIPlanPlugin's rewrite carries Google's own words in a header; a raw Google error has them in the body.
+  const original = googleOriginalMessage(input.response.headers.get(GOOGLE_MESSAGE_HEADER)) ?? message
   const wait =
     googleRetryAfterSeconds(input.response.headers.get("retry-after"), now) || googleMessageWaitSeconds(message)
   const kind = classifyGoogleAIPlanError(input.status, message, wait)
-  if (kind === "quota") {
-    const usage = yield* readGoogleAIPlanUsageSafe(google, now)
-    const hit: GoogleLimitHit = {
-      limitedAt: now,
-      ...(wait > 0 ? { resetsAt: now + Math.round(wait * 1000) } : {}),
-      ...(input.modelID ? { modelID: input.modelID } : {}),
-      ...(message ? { message: message.slice(0, 300) } : {}),
-      monthRequests: usage?.month.requests ?? 0,
-      monthTokens: usage?.month.tokens ?? 0,
-      dayRequests: usage?.day.requests ?? 0,
-      dayTokens: usage?.day.tokens ?? 0,
+  const record = (resetsAt: number | undefined, source?: string) =>
+    Effect.gen(function* () {
+      const usage = yield* readGoogleAIPlanUsageSafe(google, now)
+      const hit: GoogleLimitHit = {
+        limitedAt: now,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+        ...(input.modelID ? { modelID: input.modelID } : {}),
+        ...(original ? { message: original.slice(0, 300) } : {}),
+        ...(source ? { source } : {}),
+        monthRequests: usage?.month.requests ?? 0,
+        monthTokens: usage?.month.tokens ?? 0,
+        dayRequests: usage?.day.requests ?? 0,
+        dayTokens: usage?.day.tokens ?? 0,
+      }
+      yield* writeGoogleAIPlanState(google.storage, { activeLimit: hit, lastLimitHit: hit })
+      return true
+    })
+  if (kind === "quota") return yield* record(wait > 0 ? now + Math.round(wait * 1000) : undefined)
+  if (kind === "burst" && input.status === 429) {
+    const streak = google.streak
+    if (streak.firstAt === undefined || streak.lastAt === undefined || now - streak.lastAt > GOOGLE_STREAK_GAP_MS)
+      streak.firstAt = now
+    streak.lastAt = now
+    if (now - streak.firstAt >= GOOGLE_SUSTAINED_MS) {
+      const resetsAt = now + Math.max(GOOGLE_SUSTAINED_HOLD_MS, Math.round(wait * 1000))
+      // A 429 soon after the hold ends, with still no success, continues this streak and extends the limit.
+      streak.lastAt = resetsAt
+      google.burst.until = undefined
+      yield* Effect.logWarning("Google AI plan returned only 429s; treating it as the plan's limit", {
+        since: new Date(streak.firstAt).toISOString(),
+        resetsAt: new Date(resetsAt).toISOString(),
+        model: input.modelID,
+        message: original.slice(0, 300),
+      })
+      return yield* record(resetsAt, GOOGLE_SUSTAINED_SOURCE)
     }
-    yield* writeGoogleAIPlanState(google.storage, { activeLimit: hit, lastLimitHit: hit })
-    return true
   }
   if (kind === "burst") {
     const seconds = Math.min(GOOGLE_BURST_MAX_SECONDS, Math.max(1, wait > 0 ? wait : GOOGLE_BURST_DEFAULT_SECONDS))
@@ -1261,7 +1346,71 @@ const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanRe
   return false
 })
 
-const GOOGLE_QUOTA_PATTERN = /usage limit|daily limit|today's .*limit|per day|monthly.*limit/i
+const GOOGLE_SUSTAINED_SOURCE = "sustained-429"
+
+function googleOriginalMessage(header: string | null) {
+  if (!header) return undefined
+  try {
+    return decodeURIComponent(header) || undefined
+  } catch {
+    return undefined
+  }
+}
+
+// The plan-limit window that covers `modelID` right now, or undefined.
+function activeGoogleLimit(state: GoogleAIPlanState, modelID: string, now: number) {
+  const active = state.activeLimit
+  if (!active) return undefined
+  if (active.resetsAt !== undefined && active.resetsAt <= now) return undefined
+  if (active.modelID !== undefined && active.modelID !== modelID) return undefined
+  return active
+}
+
+function refLabel(ref: Model.Ref) {
+  return `${ref.providerID}/${ref.id}${ref.variant ? `#${ref.variant}` : ""}`
+}
+
+// A session's model call failed on the Google AI plan while the plan's limit is up: switch the session to the same
+// model and variant on Antigravity, when Antigravity offers it, and retry right away there.
+const failoverGoogleAIPlanSession = Effect.fn("QuotaPlugin.failoverGoogleAIPlanSession")(function* (
+  ctx: Context,
+  google: GoogleAIPlanSources,
+  event: SessionHooks["retry"],
+  append: (row: GoogleFailoverRow) => Promise<void>,
+) {
+  if (event.model.providerID !== GOOGLE_AI_PLAN_ID) return
+  if (event.error.status !== 402 && event.error.status !== 429) return
+  const now = yield* Clock.currentTimeMillis
+  const state = yield* readGoogleAIPlanState(google.storage)
+  const active = activeGoogleLimit(state, event.model.id, now)
+  if (!active) return
+  const models = (yield* ctx.model.list()).data
+  const target = models.find((model) => model.providerID === FALLBACK_PROVIDER_ID && model.id === event.model.id)
+  if (!target) return
+  if (event.model.variant !== undefined && !target.variants.some((variant) => variant.id === event.model.variant))
+    return
+  const to = Model.Ref.make({ ...event.model, providerID: Provider.ID.make(FALLBACK_PROVIDER_ID) })
+  yield* ctx.session.switchModel({ sessionID: event.sessionID, model: to })
+  event.decision = { retry: true, delay: 0 }
+  const row: GoogleFailoverRow = {
+    ts: new Date(now).toISOString(),
+    from: refLabel(event.model),
+    to: refLabel(to),
+    reason: "plan-limit",
+    resets_at: active.resetsAt ?? null,
+    session_id: event.sessionID,
+    agent: event.agent,
+    source: "session-retry",
+    limit_source: active.source ?? "google",
+    google_message: active.message ?? null,
+  }
+  yield* Effect.logWarning("moved a session off the Google AI plan while its limit is up", row)
+  yield* Effect.tryPromise(() => append(row)).pipe(
+    Effect.catchCause((cause) => Effect.logWarning("failed to append the Gemini failover ledger", { cause })),
+  )
+})
+
+const GOOGLE_QUOTA_PATTERN = /usage limit|daily limit|today['’]s .*limit|per day|monthly.*limit/i
 // Plan eligibility, unsupported models and regions: none of these is a spent allowance.
 const GOOGLE_NOT_QUOTA_PATTERN =
   /isn't available|is not available|doesn't have an eligible|eligible .*plan|region|location is not supported/i

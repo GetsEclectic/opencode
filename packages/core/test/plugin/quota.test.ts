@@ -23,6 +23,7 @@ import { Quota } from "@opencode/schema/quota"
 import { describe, expect } from "bun:test"
 import { eq } from "drizzle-orm"
 import { Clock, Effect, Layer } from "effect"
+import { TestClock } from "effect/testing"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
@@ -498,7 +499,7 @@ const googleFixture = (options: { readonly io?: Partial<IO>; readonly googlePlug
       const snapshot = (yield* rpc.call(Quota.Definition.id, "get", {})) as Quota.Snapshot
       return snapshot.providers.find((provider) => provider.providerID === "google-ai-plan")!
     })
-    return { credential, respond, entry }
+    return { credential, respond, entry, hooks, host: setupHost }
   })
 
 describe("QuotaPlugin google-ai-plan", () => {
@@ -800,6 +801,158 @@ describe("QuotaPlugin google-ai-plan", () => {
 
       yield* test.respond(new Response("{}", { status: 200 }))
       expect((yield* test.entry).groups[0]?.windows).toEqual([])
+    }),
+  )
+
+  // 2026-12-16: every plan request got a 429 for 15+ minutes, in wording that is neither a daily nor a per-minute limit.
+  const unexplained429 = () =>
+    Response.json(
+      { error: { message: "Resource has been exhausted (e.g. check quota)." } },
+      { status: 429, headers: { "Retry-After": "10" } },
+    )
+
+  it.effect("treats 3 minutes of nothing but 429s as the plan's limit, keeping Google's words, until a success", () =>
+    Effect.gen(function* () {
+      const test = yield* googleFixture({
+        googlePlugin: true,
+        io: { readGoogleAIPlanUsage: () => Effect.succeed(googleUsage) },
+      })
+      const event = yield* test.respond(unexplained429(), "gemini-4-neon")
+      // The session still sees the neutral, retryable copy.
+      expect(event.response.status).toBe(429)
+      expect(yield* Effect.promise(() => event.response.text())).toContain("Retrying shortly")
+      expect((yield* test.entry).groups[0]?.windows.map((item) => item.id)).toEqual(["burst"])
+
+      yield* TestClock.adjust("2 minutes")
+      yield* test.respond(unexplained429(), "gemini-4-neon")
+      expect((yield* test.entry).groups[0]?.windows.map((item) => item.id)).toEqual(["burst"])
+
+      yield* TestClock.adjust("61 seconds")
+      const now = yield* Clock.currentTimeMillis
+      yield* test.respond(unexplained429(), "gemini-4-neon")
+      const limited = yield* test.entry
+      expect(limited.groups[0]?.windows.map((item) => item.id)).toEqual(["plan-limit"])
+      const window = limited.groups[0]!.windows[0]!
+      expect(window).toMatchObject({ limited: true, detailText: "Hit at 42 req · 1.4M tok (30d) on Neon" })
+      expect(window.resetsAt).toBe(now + QuotaPlugin.GOOGLE_SUSTAINED_HOLD_MS)
+      expect(limited.groups[0]?.note?.split("\n").at(-1)).toBe(
+        "Only 429s for 3m+ · Google said: Resource has been exhausted (e.g. check quota).",
+      )
+
+      // Once the hold ends, a 429 with still no success in between continues the streak and extends the limit.
+      yield* TestClock.adjust("31 minutes")
+      expect((yield* test.entry).groups[0]?.windows).toEqual([])
+      yield* test.respond(unexplained429(), "gemini-4-neon")
+      expect((yield* test.entry).groups[0]?.windows.map((item) => item.id)).toEqual(["plan-limit"])
+
+      yield* test.respond(new Response("{}", { status: 200 }), "gemini-4-neon")
+      const cleared = yield* test.entry
+      expect(cleared.groups[0]?.windows).toEqual([])
+      expect(cleared.groups[0]?.note).not.toContain("Google said")
+    }),
+  )
+
+  it.effect("starts the 429 streak over after a success or a long pause", () =>
+    Effect.gen(function* () {
+      const test = yield* googleFixture({ googlePlugin: true })
+      yield* test.respond(unexplained429())
+      yield* TestClock.adjust("2 minutes")
+      yield* test.respond(new Response("{}", { status: 200 }))
+      yield* TestClock.adjust("2 minutes")
+      yield* test.respond(unexplained429())
+      expect((yield* test.entry).groups[0]?.windows.map((item) => item.id)).toEqual(["burst"])
+
+      yield* TestClock.adjust("6 minutes")
+      yield* test.respond(unexplained429())
+      yield* TestClock.adjust("2 minutes")
+      yield* test.respond(unexplained429())
+      expect((yield* test.entry).groups[0]?.windows.map((item) => item.id)).toEqual(["burst"])
+    }),
+  )
+
+  it.effect("keeps Google's original daily-limit message with the hit, past the provider's rewrite", () =>
+    Effect.gen(function* () {
+      const test = yield* googleFixture({ googlePlugin: true })
+      const original = "You’ve reached today’s AI Ultra limit for gemini-4-hydrogen in third-party apps."
+      const event = yield* test.respond(
+        Response.json({ error: { message: original } }, { status: 429, headers: { "Retry-After": "600" } }),
+      )
+      expect(yield* Effect.promise(() => event.response.text())).not.toContain("third-party apps")
+      expect((yield* test.entry).groups[0]?.note?.split("\n").at(-1)).toBe(`Limit hit · Google said: ${original}`)
+    }),
+  )
+
+  it.effect("moves a running session to the same model on Antigravity while the plan's limit is up", () =>
+    Effect.gen(function* () {
+      const rows: QuotaPlugin.GoogleFailoverRow[] = []
+      const test = yield* googleFixture({
+        googlePlugin: true,
+        io: { appendFailoverRow: async (row) => void rows.push(row) },
+      })
+      const antigravity = Provider.ID.make("antigravity")
+      yield* test.host.provider.transform((editor) => {
+        if (editor.get(antigravity)) return
+        editor.add({
+          info: Provider.Info.empty(antigravity),
+          models: [
+            {
+              ...Model.Info.default(antigravity, Model.ID.make("gemini-4-neon")),
+              variants: [{ id: Model.VariantID.make("medium") }],
+            },
+          ],
+        })
+      })
+      const session = yield* test.host.session.create({ title: "Ultra failover" })
+      const ultra = Model.Ref.make({
+        providerID: googleProviderID,
+        id: Model.ID.make("gemini-4-neon"),
+        variant: Model.VariantID.make("medium"),
+      })
+      yield* test.host.session.switchModel({ sessionID: session.id, model: ultra })
+      const retry = (model: Model.Ref, status = 429) =>
+        test.hooks
+          .trigger("session", "retry", {
+            sessionID: session.id,
+            agent: Agent.ID.make("build"),
+            model,
+            error: { type: "provider", message: "Google is limiting requests right now.", status },
+            attempt: 2,
+            decision: { retry: true, delay: 15_000 },
+          })
+          .pipe(Effect.map((event) => event.decision))
+      const model = () => test.host.session.get({ sessionID: session.id }).pipe(Effect.map((info) => info.model))
+
+      // No limit yet: the plan's own retry stands.
+      expect(yield* retry(ultra)).toEqual({ retry: true, delay: 15_000 })
+      expect(yield* model()).toEqual(ultra)
+
+      yield* test.respond(
+        Response.json(
+          { error: { message: "You've reached today's AI Ultra limit for gemini-4-neon in third-party apps." } },
+          { status: 429, headers: { "Retry-After": "3600" } },
+        ),
+        "gemini-4-neon",
+      )
+      // A variant Antigravity doesn't offer stays where it is.
+      const high = Model.Ref.make({ ...ultra, variant: Model.VariantID.make("high") })
+      expect(yield* retry(high, 402)).toEqual({ retry: true, delay: 15_000 })
+      expect(rows).toEqual([])
+
+      // The daily limit's 402 isn't retryable on the plan, but is retried at once on Antigravity.
+      expect(yield* retry(ultra, 402)).toEqual({ retry: true, delay: 0 })
+      expect(yield* model()).toEqual(Model.Ref.make({ ...ultra, providerID: antigravity }))
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({
+        from: "google-ai-plan/gemini-4-neon#medium",
+        to: "antigravity/gemini-4-neon#medium",
+        reason: "plan-limit",
+        session_id: session.id,
+        agent: "build",
+        source: "session-retry",
+        limit_source: "google",
+        google_message: "You've reached today's AI Ultra limit for gemini-4-neon in third-party apps.",
+      })
+      expect(rows[0]!.resets_at).toBeGreaterThan(Date.parse(rows[0]!.ts))
     }),
   )
 })

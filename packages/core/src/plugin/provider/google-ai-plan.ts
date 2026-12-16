@@ -35,6 +35,8 @@ const baseURL = "https://generativelanguage.googleapis.com/v1beta"
 const modelPackage = "@opencode/ai/providers/google/interactions"
 // Google sends a refresh token only with fresh consent, so a sign-in that got none asks for consent next time.
 const reconsentKey = "google-ai-plan-reconsent"
+/** Google's original error message, URI-encoded, on a 402 or 429 whose body this plugin rewrote. */
+export const GOOGLE_MESSAGE_HEADER = "x-opencode-google-message"
 // The release models with Google's official names, Google's default first. Other IDs fail on the per-user quota
 // endpoint.
 const models: Record<string, string> = {
@@ -181,7 +183,17 @@ export const GoogleAIPlanPlugin = define({
         const error = Option.getOrUndefined(decodeError(text))?.error
         if (!error) return
         const message = typeof error === "string" ? error : (error.message ?? "")
-        const wait = retryAfter(event.response.headers.get("retry-after")) || retryIn(message)
+        const header = event.response.headers.get("retry-after")
+        const wait = retryAfter(header) || retryIn(message)
+        // The plan's limits are undocumented and the copy below replaces Google's wording, so keep the original in the
+        // log to learn what each limit is.
+        if (status === 402 || status === 429)
+          yield* Effect.logWarning("Google AI plan limited a request", {
+            status,
+            message: message.slice(0, 500),
+            retryAfter: header ?? undefined,
+            model: event.model.id,
+          })
         const unavailable = unsupported(status, message, wait)
         const copy = unavailable ?? describe(status, message, text, wait)
         if (!copy) return
@@ -189,9 +201,11 @@ export const GoogleAIPlanPlugin = define({
         // 402 and a "usage limit" 429 are quota errors, which OpenCode shows once and doesn't retry. Any other 429 is
         // a per-minute limit and keeps its headers, so OpenCode waits Retry-After and retries.
         const keep = status === 429 && !unavailable
-        const headers = keep ? new Headers(event.response.headers) : undefined
+        const headers = keep ? new Headers(event.response.headers) : new Headers()
         // Google's guidance: without a Retry-After, wait 15 seconds (or the time the message gives).
-        if (headers && !headers.has("retry-after")) headers.set("retry-after", String(Math.ceil(wait) || 15))
+        if (keep && !headers.has("retry-after")) headers.set("retry-after", String(Math.ceil(wait) || 15))
+        // The quota plugin records Google's own words with a limit hit. URI-encoded: header values must be Latin-1.
+        headers.set(GOOGLE_MESSAGE_HEADER, encodeURIComponent(message.slice(0, 300)))
         event.response = Response.json({ error: { message: copy } }, { status: keep ? 429 : 402, headers })
       }),
       { providerID },
@@ -455,7 +469,7 @@ function unsupported(status: number, message: string, retryAfter: number) {
     return /not supported for per-user quota|(?:isn't|aren't) supported for this request/i.test(message)
       ? copy
       : undefined
-  if (status !== 429 || !/per day|today's .*limit|daily limit/i.test(message)) return
+  if (status !== 429 || !/per day|today['’]s .*limit|daily limit/i.test(message)) return
   if ((/please upgrade your tier/i.test(message) && retryAfter <= 0) || /limit: 0\b/i.test(message)) return copy
 }
 
@@ -466,7 +480,7 @@ function describe(status: number, message: string, body: string, retryAfter: num
       : undefined
   if (status === 429) {
     // A neutral message, so wording such as "quota exceeded" can't make OpenCode treat it as a quota error.
-    if (!/today's .*limit|per day|daily limit/i.test(message))
+    if (!/today['’]s .*limit|per day|daily limit/i.test(message))
       return "Google is limiting requests right now. Retrying shortly."
     const reset = retryAfter > 0 ? ` It resets in ${duration(retryAfter)}.` : ""
     return `You've reached today's ${name} usage limit for this model.${reset} Switch to another Gemini model or use a Gemini API key.`
