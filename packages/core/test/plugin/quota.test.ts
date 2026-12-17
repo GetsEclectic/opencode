@@ -890,12 +890,22 @@ describe("QuotaPlugin google-ai-plan", () => {
       const original =
         "You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset."
       const event = yield* test.respond(Response.json({ error: { message: original } }, { status: 429 }), "gemini-4-neon")
+      // Worded as a usage limit, so OpenCode doesn't retry a spent plan when the session can't fail over.
       expect(event.response.status).toBe(429)
+      expect(yield* Effect.promise(() => event.response.text())).toContain("usage limit")
       const limited = yield* test.entry
       expect(limited.groups[0]?.windows.map((item) => item.id)).toEqual(["plan-limit"])
       expect(limited.groups[0]!.windows[0]!.resetsAt).toBe(now + QuotaPlugin.GOOGLE_SUSTAINED_HOLD_MS)
       expect(limited.groups[0]?.note?.split("\n").at(-1)).toBe(`Limit hit · Google said: ${original}`)
       expect(QuotaPlugin.classifyGoogleAIPlanError(429, original, 0)).toBe("quota")
+      // The allowance covers the whole plan, so the hit names no model, and Google's own reset time in the message sets
+      // the hold.
+      expect(limited.groups[0]!.windows[0]!.detailText).not.toContain("on Neon")
+      yield* test.respond(
+        Response.json({ error: { message: `${original} Please retry in 5h0m0s.` } }, { status: 429 }),
+        "gemini-4-hydrogen",
+      )
+      expect((yield* test.entry).groups[0]!.windows[0]!.resetsAt).toBe(now + 5 * 3_600_000)
     }),
   )
 

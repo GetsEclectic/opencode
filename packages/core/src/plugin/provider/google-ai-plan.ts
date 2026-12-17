@@ -479,6 +479,10 @@ function describe(status: number, message: string, body: string, retryAfter: num
       ? "Gemini API access isn't available in your region. See https://ai.google.dev/gemini-api/docs/available-regions."
       : undefined
   if (status === 429) {
+    // A spent plan allowance ("You've reached your monthly Google AI Ultra allowance in third-party apps."): retrying
+    // never helps, so word it as a usage limit, which OpenCode doesn't retry. The quota plugin fails over first.
+    if (/allowance/i.test(message))
+      return `You've reached your ${name} usage limit. Switch to another Gemini model or use a Gemini API key.`
     // A neutral message, so wording such as "quota exceeded" can't make OpenCode treat it as a quota error.
     if (!/today['’]s .*limit|per day|daily limit/i.test(message))
       return "Google is limiting requests right now. Retrying shortly."

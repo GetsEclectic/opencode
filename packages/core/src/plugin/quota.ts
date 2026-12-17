@@ -1300,7 +1300,9 @@ const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanRe
   // GoogleAIPlanPlugin's rewrite carries Google's own words in a header; a raw Google error has them in the body.
   const original = googleOriginalMessage(input.response.headers.get(GOOGLE_MESSAGE_HEADER)) ?? message
   const wait =
-    googleRetryAfterSeconds(input.response.headers.get("retry-after"), now) || googleMessageWaitSeconds(message)
+    googleRetryAfterSeconds(input.response.headers.get("retry-after"), now) ||
+    googleMessageWaitSeconds(message) ||
+    googleMessageWaitSeconds(original)
   // Classify Google's own words: GoogleAIPlanPlugin rewrites any limit it doesn't recognize to neutral copy.
   const kind = classifyGoogleAIPlanError(input.status, original, wait)
   const record = (resetsAt: number | undefined, source?: string) =>
@@ -1309,7 +1311,8 @@ const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanRe
       const hit: GoogleLimitHit = {
         limitedAt: now,
         ...(resetsAt !== undefined ? { resetsAt } : {}),
-        ...(input.modelID ? { modelID: input.modelID } : {}),
+        // A spent allowance covers the whole plan, so it limits every model, not just the one that hit it.
+        ...(input.modelID && !GOOGLE_ALLOWANCE_PATTERN.test(original) ? { modelID: input.modelID } : {}),
         ...(original ? { message: original.slice(0, 300) } : {}),
         ...(source ? { source } : {}),
         monthRequests: usage?.month.requests ?? 0,
@@ -1414,6 +1417,7 @@ const failoverGoogleAIPlanSession = Effect.fn("QuotaPlugin.failoverGoogleAIPlanS
 })
 
 // 2026-12-16: the spent Ultra plan answered "You've reached your monthly Google AI Ultra allowance in third-party apps."
+const GOOGLE_ALLOWANCE_PATTERN = /allowance/i
 const GOOGLE_QUOTA_PATTERN = /usage limit|daily limit|today['’]s .*limit|per day|monthly.*limit|allowance/i
 // Plan eligibility, unsupported models and regions: none of these is a spent allowance.
 const GOOGLE_NOT_QUOTA_PATTERN =
