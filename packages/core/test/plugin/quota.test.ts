@@ -882,6 +882,23 @@ describe("QuotaPlugin google-ai-plan", () => {
     }),
   )
 
+  // 2026-12-16: the spent plan said this on a 429 with no Retry-After; it waited out 3 minutes of 429s every 30 minutes.
+  it.effect("records a spent monthly allowance from its first 429, past the provider's neutral rewrite", () =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis
+      const test = yield* googleFixture({ googlePlugin: true })
+      const original =
+        "You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset."
+      const event = yield* test.respond(Response.json({ error: { message: original } }, { status: 429 }), "gemini-4-neon")
+      expect(event.response.status).toBe(429)
+      const limited = yield* test.entry
+      expect(limited.groups[0]?.windows.map((item) => item.id)).toEqual(["plan-limit"])
+      expect(limited.groups[0]!.windows[0]!.resetsAt).toBe(now + QuotaPlugin.GOOGLE_SUSTAINED_HOLD_MS)
+      expect(limited.groups[0]?.note?.split("\n").at(-1)).toBe(`Limit hit · Google said: ${original}`)
+      expect(QuotaPlugin.classifyGoogleAIPlanError(429, original, 0)).toBe("quota")
+    }),
+  )
+
   it.effect("moves a running session to the same model on Antigravity while the plan's limit is up", () =>
     Effect.gen(function* () {
       const rows: QuotaPlugin.GoogleFailoverRow[] = []

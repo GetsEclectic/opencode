@@ -1044,7 +1044,8 @@ const GOOGLE_BURST_MAX_SECONDS = 120
 // 2026-12-16: the plan answered every request with a 429 for over 15 minutes, worded as neither a daily nor a
 // per-minute limit. Only 429s for this long, with no success between, is treated as the plan's limit.
 export const GOOGLE_SUSTAINED_MS = 3 * 60_000
-// How long a sustained-429 limit holds when Google gives no longer wait. The next success clears it sooner.
+// How long a plan limit holds at least, when Google gives no longer wait. The next success clears it sooner; when it ends, the next request probes the plan again, and a still
+// spent allowance is recognized from that one 429 and the session fails over at once.
 export const GOOGLE_SUSTAINED_HOLD_MS = 30 * 60_000
 // A pause longer than this between 429s starts a new streak.
 const GOOGLE_STREAK_GAP_MS = 5 * 60_000
@@ -1300,7 +1301,8 @@ const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanRe
   const original = googleOriginalMessage(input.response.headers.get(GOOGLE_MESSAGE_HEADER)) ?? message
   const wait =
     googleRetryAfterSeconds(input.response.headers.get("retry-after"), now) || googleMessageWaitSeconds(message)
-  const kind = classifyGoogleAIPlanError(input.status, message, wait)
+  // Classify Google's own words: GoogleAIPlanPlugin rewrites any limit it doesn't recognize to neutral copy.
+  const kind = classifyGoogleAIPlanError(input.status, original, wait)
   const record = (resetsAt: number | undefined, source?: string) =>
     Effect.gen(function* () {
       const usage = yield* readGoogleAIPlanUsageSafe(google, now)
@@ -1318,7 +1320,8 @@ const observeGoogleAIPlanResponse = Effect.fn("QuotaPlugin.observeGoogleAIPlanRe
       yield* writeGoogleAIPlanState(google.storage, { activeLimit: hit, lastLimitHit: hit })
       return true
     })
-  if (kind === "quota") return yield* record(wait > 0 ? now + Math.round(wait * 1000) : undefined)
+  // GoogleAIPlanPlugin adds a 15s Retry-After when Google gives none, so a short wait is not the limit's reset.
+  if (kind === "quota") return yield* record(now + Math.max(GOOGLE_SUSTAINED_HOLD_MS, Math.round(wait * 1000)))
   if (kind === "burst" && input.status === 429) {
     const streak = google.streak
     if (streak.firstAt === undefined || streak.lastAt === undefined || now - streak.lastAt > GOOGLE_STREAK_GAP_MS)
@@ -1410,7 +1413,8 @@ const failoverGoogleAIPlanSession = Effect.fn("QuotaPlugin.failoverGoogleAIPlanS
   )
 })
 
-const GOOGLE_QUOTA_PATTERN = /usage limit|daily limit|today['’]s .*limit|per day|monthly.*limit/i
+// 2026-12-16: the spent Ultra plan answered "You've reached your monthly Google AI Ultra allowance in third-party apps."
+const GOOGLE_QUOTA_PATTERN = /usage limit|daily limit|today['’]s .*limit|per day|monthly.*limit|allowance/i
 // Plan eligibility, unsupported models and regions: none of these is a spent allowance.
 const GOOGLE_NOT_QUOTA_PATTERN =
   /isn't available|is not available|doesn't have an eligible|eligible .*plan|region|location is not supported/i
