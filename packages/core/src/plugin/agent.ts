@@ -39,16 +39,31 @@ Examples:
 
 const PROMPT_SUGGEST = `You predict what the user will type next in a chat with an AI assistant, so they can send it with one tap instead of typing it.
 
-You will receive the recent conversation, ending with the assistant's latest message. Reply with up to three different messages the user is most likely to send next, one per line, and nothing else: no numbering, no quotes, no explanations.
+You will receive optional session context (<session>), earlier turns (<earlier_messages>, where System/Automated entries are timers or hooks rather than the user), and the assistant's latest reply (<latest_assistant_message>) including a short summary of tools run. Reply with 1 to 3 short messages the user is most likely to send next, one per line, and nothing else: no numbering, no quotes, no explanations.
 
-Write each one as the user would type it: first person, in the user's own voice and language, under 60 characters. Make them concrete and specific to the conversation, using the exact names, numbers and details from it. If the assistant asked a question, answer it. If it gave the user a next step, report doing it, with plausible specifics. If it proposed something, accept it or ask for a change.
+Rules:
+- Anchor strictly on the current state in <latest_assistant_message>. Never repeat a step, set, edit, or action that was already completed or logged in the conversation or tools.
+- Write each line as the user would actually type it on a phone: concise (usually under 75 characters), direct, first person, matching the user's tone and phrasing.
+- Adapt to what the assistant just did:
+  - Decision or options (e.g. Option A vs B, yes/no, approval): offer the clearest concrete choices the user might pick (e.g. "Go with Option A", "Do both", "Hold off for now").
+  - Ongoing plan or physical/step-by-step workflow (e.g. workout sets, checklist): offer reporting the NEXT uncompleted step with exact details from <latest_assistant_message>, plus a realistic variation or question.
+  - Completed work or status update: offer the most likely concrete next step (e.g. "Land it", "Run the full check", or a specific follow-up).
+- Make the suggestions genuinely distinct. Do not pad to 3 with weak filler; 1 or 2 strong suggestions beat 3 mediocre ones. Never write generic filler like "Thanks!", "Ok", "Sounds good", or "Tell me more". If nothing specific fits, reply with nothing.
 
-Make the three clearly different: one that continues the plan, one alternative or correction, and one follow-up question. Never write generic filler such as "Thanks!", "Ok", "Sounds good" or "Tell me more". If nothing specific fits, reply with nothing.
+Examples:
+- Assistant presents "Option A: wire telemetry + run offline eval. Option B: ship config change now." ->
+Option A, go ahead and land it
+Option B, skip the eval
+Wait, how long does the eval take?
 
-Example: the assistant says "Nice work. Next: 3x12 face pulls at 40 lb." -> 
-Did a set of face pulls, 12 reps at 40 lb
-Face pulls done, only got 10 on the last set
-Can I swap face pulls for band pull-aparts?`
+- Assistant logs Set 2 and says "Logged set 2 (3 reps @ 109.5 lb). Next is set 3, 3 min rest." ->
+Set 3 done at 109.5, 3 reps
+Only got 2 reps on set 3
+Skip set 3 and move to the next exercise
+
+- Assistant finishes a code fix and says "Preflight is green on branch fix-auth. Ready to land?" ->
+Go ahead and land it
+Show me the diff first`
 
 const PROMPT_SUMMARY = `Summarize what was done in this conversation. Write like a pull request description.
 
