@@ -897,7 +897,7 @@ return [one, two]`,
     }),
   )
 
-  e2e.live("never lets a hook replace a model the script named", () =>
+  e2e.live("lets a hook replace a model the script named, like a direct subagent call", () =>
     Effect.gen(function* () {
       const h = yield* harness()
       const inputs: unknown[] = []
@@ -913,6 +913,18 @@ return [one, two]`,
       })
       expect(result).toBe("hi")
       expect(inputs).toEqual([{ agent: "reviewer", model: "test/explicit" }])
+      expect((yield* childModels(h)).map((child) => child.model)).toEqual(["challenger"])
+    }),
+  )
+
+  e2e.live("keeps a model the script named when no hook changes it", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      yield* setup(h, () => Effect.void)
+      const result = yield* h.run(`return await agent("Say hi", { agent: "reviewer", model: "test/explicit" })`, {
+        reviewer: [TestLLM.text("hi", "child-1")],
+      })
+      expect(result).toBe("hi")
       expect((yield* childModels(h)).map((child) => child.model)).toEqual(["explicit"])
     }),
   )

@@ -176,8 +176,9 @@ export const Plugin = {
       ...(input.model === undefined ? {} : { model: input.model }),
     })
 
-    // A before hook may only choose the model, and only when the script named none. Any hook failure leaves the spawn
-    // exactly as the script asked: an observer plugin must never break a script.
+    // A before hook may only choose the model. Like a direct `subagent` call, it may also replace a model the script named
+    // (a routing plugin keeps a reviewer cross-family, or moves a limited provider to its fallback). Any hook failure
+    // leaves the spawn exactly as the script asked: an observer plugin must never break a script.
     const beforeSpawn = <I extends SpawnInput>(input: I, execution: Execution, childID: SessionSchema.ID) =>
       Effect.gen(function* () {
         const event = spawnEvent(execution, childID, hookInput(input))
@@ -189,9 +190,9 @@ export const Plugin = {
             ),
           ),
         )
-        if (input.model !== undefined || !Predicate.isObject(hooked)) return input
+        if (!Predicate.isObject(hooked)) return input
         const model = hooked.model
-        return typeof model === "string" && model !== "" ? { ...input, model } : input
+        return typeof model === "string" && model !== "" && model !== input.model ? { ...input, model } : input
       })
 
     // Reports the spawn's outcome the way a direct `subagent` call does: the child's session id in output and metadata.
