@@ -10,6 +10,9 @@ import type {
 } from "@agentclientprotocol/sdk"
 import { spawn } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
+import { existsSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { Schema } from "effect"
 import {
@@ -284,9 +287,14 @@ function terminate(child: ChildProcess, graceMs = 5_000) {
   child.kill("SIGTERM")
 }
 
+export function defaultAcpArgs(): string[] {
+  const geminiDir = process.env.OPENCODE_AGY_GEMINI_DIR || join(homedir(), ".gemini-acp")
+  return existsSync(geminiDir) ? ["acp", "--gemini-dir", geminiDir] : ["acp"]
+}
+
 function spawnCLI(options: Options): Promise<ChildProcess> {
   return new Promise<ChildProcess>((resolve, reject) => {
-    const proc = spawn(options.command ?? "agy", options.args ?? ["acp"], {
+    const proc = spawn(options.command ?? "agy", options.args ?? defaultAcpArgs(), {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, OPENCODE_ACP: "1" },
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),

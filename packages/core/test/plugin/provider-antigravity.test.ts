@@ -1070,6 +1070,26 @@ describe("AntigravitySession", () => {
     }),
   )
 
+  it.effect("passes --gemini-dir when OPENCODE_AGY_GEMINI_DIR exists and omits it when missing", () =>
+    Effect.promise(async () => {
+      const { mkdtempSync, rmSync } = await import("node:fs")
+      const { tmpdir } = await import("node:os")
+      const { join } = await import("node:path")
+      const dir = mkdtempSync(join(tmpdir(), "opencode-agy-dir-"))
+      const prev = process.env.OPENCODE_AGY_GEMINI_DIR
+      try {
+        process.env.OPENCODE_AGY_GEMINI_DIR = dir
+        expect(AntigravityACPClient.defaultAcpArgs()).toEqual(["acp", "--gemini-dir", dir])
+        process.env.OPENCODE_AGY_GEMINI_DIR = join(dir, "does-not-exist")
+        expect(AntigravityACPClient.defaultAcpArgs()).toEqual(["acp"])
+      } finally {
+        if (prev === undefined) delete process.env.OPENCODE_AGY_GEMINI_DIR
+        else process.env.OPENCODE_AGY_GEMINI_DIR = prev
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }),
+  )
+
   it.effect("passes OPENCODE_ACP=1 in the spawned CLI environment", () =>
     Effect.promise(async () => {
       const envCli = `
