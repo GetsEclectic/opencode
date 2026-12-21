@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk"
 import { AntigravityACP } from "@opencode/core/plugin/provider/antigravity/antigravity/acp"
+import { AntigravityACPClient } from "@opencode/core/plugin/provider/antigravity/antigravity/acp-client"
 import { AntigravityCatalog } from "@opencode/core/plugin/provider/antigravity/antigravity/catalog"
 import { AntigravityMcpBridge } from "@opencode/core/plugin/provider/antigravity/antigravity/mcp-bridge"
 import { AntigravitySession } from "@opencode/core/plugin/provider/antigravity/antigravity/session"
@@ -825,6 +826,34 @@ const turn = (sessionID: string | undefined, model = "gemini-3.8-flash", effort?
   prompt: [{ kind: "text" as const, text: "hi" }],
 })
 
+const until = async (done: () => boolean) => {
+  const deadline = performance.now() + 2_000
+  while (!done()) {
+    if (performance.now() > deadline) throw new Error("timed out waiting")
+    await Bun.sleep(2)
+  }
+}
+
+/** A directory that was there when the CLI started and is gone at every later check. */
+const once = (first: boolean) => {
+  let asked = false
+  return () => {
+    if (asked) return !first
+    asked = true
+    return first
+  }
+}
+
+// Answers the ACP handshake, then stays up through a closed stdin and SIGTERM.
+const STUBBORN_CLI = `
+process.on("SIGTERM", () => {})
+setInterval(() => {}, 1000)
+process.stdin.on("data", (chunk) => {
+  const request = JSON.parse(String(chunk))
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1, agentCapabilities: {} } }))
+})
+`
+
 describe("AntigravitySession", () => {
   it.effect("keeps one CLI conversation per OpenCode session and switches its model only on a change", () =>
     Effect.promise(async () => {
@@ -875,6 +904,169 @@ describe("AntigravitySession", () => {
       await session.run(turn("ses_a"), () => {}, signal)
       expect(clis.length).toBe(2)
       expect(clis[1].calls).toEqual(["new cli2-s1", "prompt cli2-s1"])
+    }),
+  )
+
+  it.effect("closes an idle CLI, and seeds the history into a new one on the next turn", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions({ idleTimeoutMs: 20 })
+      const step = (history: string[]) => ({
+        ...turn("ses_a"),
+        prompt: [{ kind: "text" as const, text: "latest" }],
+        history: () => history,
+        ...(history.length > 1 ? { seed: () => [{ kind: "text" as const, text: "whole history" }] } : {}),
+      })
+      await session.run(step(["u1"]), () => {}, signal)
+      expect(clis[0].calls).not.toContain("exit")
+      await until(() => clis[0].calls.includes("exit"))
+      await session.run(step(["u1", "a1", "u2"]), () => {}, signal)
+      expect(clis.length).toBe(2)
+      expect(clis[1].calls).toEqual(["new cli2-s1", "prompt cli2-s1"])
+      expect(clis[1].sent).toEqual(["whole history"])
+      await session.close()
+    }),
+  )
+
+  it.effect("starts a new CLI for a turn that arrives while the idle one is still closing", () =>
+    Effect.promise(async () => {
+      const closing = Promise.withResolvers<void>()
+      const clis: FakeCLI[] = []
+      const session = AntigravitySession.make({
+        directory: "/repo",
+        idleTimeoutMs: 20,
+        connect: async (acp) => {
+          const cli = fakeCLI(clis.length + 1, acp.permission)
+          clis.push(cli)
+          return {
+            ...cli.connection,
+            close: async () => {
+              await cli.connection.close()
+              await closing.promise
+            },
+          }
+        },
+      })
+      await session.run(turn("ses_a"), () => {}, signal)
+      await until(() => clis[0].calls.includes("exit"))
+      await session.run(turn("ses_a"), () => {}, signal)
+      expect(clis[1].calls).toEqual(["new cli2-s1", "prompt cli2-s1"])
+      // The old CLI's exit does not take the new one with it.
+      closing.resolve()
+      clis[0].die()
+      await Bun.sleep(0)
+      await session.run(turn("ses_a"), () => {}, signal)
+      expect(clis.length).toBe(2)
+      await session.close()
+    }),
+  )
+
+  it.effect("never closes the CLI during a turn, and waits the whole idle time after the last one", () =>
+    Effect.promise(async () => {
+      const gates = new Map([
+        ["cli1-s1", Promise.withResolvers<void>()],
+        ["cli1-s2", Promise.withResolvers<void>()],
+      ])
+      const { session, clis } = sessions(
+        { idleTimeoutMs: 40, missingDirectoryCheckMs: 5, directoryExists: once(true) },
+        (_cli, sessionId) => gates.get(sessionId)!.promise,
+      )
+      const first = session.run(turn("ses_a"), () => {}, signal)
+      const second = session.run(turn("ses_b"), () => {}, signal)
+      await Bun.sleep(100)
+      expect(clis[0].calls).not.toContain("exit")
+      // One turn ending does not make the CLI idle while another runs.
+      gates.get("cli1-s1")!.resolve()
+      await first
+      await Bun.sleep(100)
+      expect(clis[0].calls).not.toContain("exit")
+      gates.get("cli1-s2")!.resolve()
+      await second
+      expect(clis[0].calls).not.toContain("exit")
+      await until(() => clis[0].calls.includes("exit"))
+      expect(clis.length).toBe(1)
+    }),
+  )
+
+  it.effect("restarts the idle time after each turn", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions({ idleTimeoutMs: 200 })
+      await session.run(turn("ses_a"), () => {}, signal)
+      await Bun.sleep(120)
+      await session.run(turn("ses_a"), () => {}, signal)
+      const ended = performance.now()
+      await until(() => clis[0].calls.includes("exit"))
+      expect(performance.now() - ended).toBeGreaterThan(180)
+      expect(clis.length).toBe(1)
+    }),
+  )
+
+  it.effect("closes an idle CLI early once its directory is deleted", () =>
+    Effect.promise(async () => {
+      let exists = true
+      const { session, clis } = sessions({ missingDirectoryCheckMs: 10, directoryExists: () => exists })
+      await session.refresh()
+      await Bun.sleep(50)
+      expect(clis[0].calls).not.toContain("exit")
+      exists = false
+      await until(() => clis[0].calls.includes("exit"))
+    }),
+  )
+
+  it.effect("keeps the CLI of a directory that never existed", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions({ missingDirectoryCheckMs: 5, directoryExists: () => false })
+      await session.run(turn("ses_a"), () => {}, signal)
+      await Bun.sleep(50)
+      expect(clis[0].calls).not.toContain("exit")
+      await session.close()
+    }),
+  )
+
+  it.effect("keeps an idle CLI when both checks are off", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions({
+        idleTimeoutMs: 0,
+        missingDirectoryCheckMs: 0,
+        directoryExists: once(true),
+      })
+      await session.run(turn("ses_a"), () => {}, signal)
+      await Bun.sleep(50)
+      expect(clis[0].calls).not.toContain("exit")
+      await session.close()
+    }),
+  )
+
+  it.effect("stops both idle checks on close", () =>
+    Effect.promise(async () => {
+      let checks = 0
+      const { session, clis } = sessions({
+        idleTimeoutMs: 30,
+        missingDirectoryCheckMs: 5,
+        directoryExists: () => {
+          checks += 1
+          return true
+        },
+      })
+      await session.run(turn("ses_a"), () => {}, signal)
+      await session.close()
+      const before = checks
+      await Bun.sleep(80)
+      expect(checks).toBe(before)
+      expect(clis[0].calls.filter((call) => call === "exit")).toEqual(["exit"])
+    }),
+  )
+
+  it.effect("kills a CLI that ignores SIGTERM, and closes only once", () =>
+    Effect.promise(async () => {
+      const client = await AntigravityACPClient.Client.start({
+        command: process.execPath,
+        args: ["-e", STUBBORN_CLI],
+        killGraceMs: 50,
+      })
+      const first = client.close()
+      expect(client.close()).toBe(first)
+      await first
+      await client.closed
     }),
   )
 

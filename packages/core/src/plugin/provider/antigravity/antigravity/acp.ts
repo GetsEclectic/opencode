@@ -156,6 +156,8 @@ export interface NewSessionOptions {
 }
 
 export interface Options {
+  /** How long the CLI gets to exit after SIGTERM before it is killed. Defaults to 5 seconds. */
+  readonly killGraceMs?: number
   /** The Antigravity CLI to run. Defaults to "agy" on PATH. */
   readonly command?: string
   /** The arguments for the CLI. Defaults to ["acp"], the CLI's ACP server. */

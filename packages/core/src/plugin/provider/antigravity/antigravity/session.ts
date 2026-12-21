@@ -1,5 +1,6 @@
 export * as AntigravitySession from "./session.js"
 
+import { existsSync } from "node:fs"
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk"
 import { AntigravityACP } from "./acp.js"
 import { AntigravityCatalog } from "./catalog.js"
@@ -7,7 +8,8 @@ import { AntigravityCatalog } from "./catalog.js"
 /**
  * One CLI runs for the plugin, started on first use, and each OpenCode session gets its own CLI
  * conversation so sessions never continue each other's. A request outside a session, such as a
- * title, runs in a throwaway conversation. When the CLI dies, the next turn starts a new one.
+ * title, runs in a throwaway conversation. When the CLI dies, the next turn starts a new one, so
+ * an idle CLI is closed to free its memory, and sooner when its directory is deleted.
  *
  * A conversation is sent only the latest message, so it must hold everything before it. When it
  * does not, because the CLI restarted or OpenCode rewrote the history (a compaction, an undo),
@@ -98,6 +100,14 @@ export interface Options {
   /** Called when the CLI reports a model list that differs from the one known so far. */
   readonly onModels?: (groups: readonly AntigravityCatalog.Group[]) => void
   readonly connect?: (options: AntigravityACP.Options) => Promise<Connection>
+  /** How long the CLI may sit idle before it is closed. Defaults to 10 minutes, and 0 or less never closes it. */
+  readonly idleTimeoutMs?: number
+  /**
+   * How often an idle CLI's directory is checked, to close the CLI once the directory is deleted.
+   * Defaults to 30 seconds, and 0 or less never checks.
+   */
+  readonly missingDirectoryCheckMs?: number
+  readonly directoryExists?: (directory: string) => boolean
 }
 
 interface Conversation {
@@ -117,8 +127,17 @@ interface Owner {
 
 export const make = (options: Options): Interface => {
   const connect = options.connect ?? startCLI
+  const idleTimeoutMs = options.idleTimeoutMs ?? 10 * 60 * 1000
+  const missingDirectoryCheckMs = options.missingDirectoryCheckMs ?? 30_000
+  const directoryExists = options.directoryExists ?? existsSync
   let groups: readonly AntigravityCatalog.Group[] = options.initial ?? []
   let client: Promise<Connection> | undefined
+  // A directory that never existed cannot be deleted, so only one seen at the CLI's start is checked.
+  let directoryExistedAtStart = false
+  // The calls using the CLI now. It is closed only when there are none.
+  let active = 0
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let directoryTimer: ReturnType<typeof setInterval> | undefined
   // The conversations belong to the CLI that opened them, so they go when it goes.
   const conversations = new Map<string, Promise<Conversation>>()
   // Who a CLI conversation runs for, so its permission requests are checked against the right rules.
@@ -137,8 +156,16 @@ export const make = (options: Options): Interface => {
     await connection?.closeSession(chat.sessionId).catch(() => {})
   }
 
+  const clearTimers = () => {
+    clearTimeout(idleTimer)
+    clearInterval(directoryTimer)
+    idleTimer = undefined
+    directoryTimer = undefined
+  }
+
   const forget = (stale: Promise<Connection>) => {
     if (client !== stale) return
+    clearTimers()
     client = undefined
     conversations.clear()
     owners.clear()
@@ -157,6 +184,7 @@ export const make = (options: Options): Interface => {
 
   const ensure = () => {
     if (client) return client
+    directoryExistedAtStart = directoryExists(options.directory)
     const started = connect({ cwd: options.directory, permission: permit, tools: options.tools })
     client = started
     started.then(
@@ -164,6 +192,43 @@ export const make = (options: Options): Interface => {
       () => forget(started),
     )
     return started
+  }
+
+  const reap = async (expected: Promise<Connection>) => {
+    if (active > 0 || client !== expected) return
+    // Forgotten before it closes, so a turn that arrives meanwhile starts a new CLI.
+    forget(expected)
+    const connection = await expected.catch(() => undefined)
+    await connection?.close().catch(() => {})
+  }
+
+  const watchIdle = () => {
+    clearTimers()
+    const idle = client
+    if (active > 0 || !idle) return
+    // Neither timer may keep the process alive.
+    if (idleTimeoutMs > 0) {
+      idleTimer = setTimeout(() => void reap(idle), idleTimeoutMs)
+      idleTimer.unref?.()
+    }
+    if (missingDirectoryCheckMs > 0 && directoryExistedAtStart) {
+      directoryTimer = setInterval(() => {
+        if (!directoryExists(options.directory)) void reap(idle)
+      }, missingDirectoryCheckMs)
+      directoryTimer.unref?.()
+    }
+  }
+
+  /** Runs a call on the CLI, which stays open until the call settles. */
+  const use = async <A>(call: (connection: Connection) => Promise<A>) => {
+    active += 1
+    clearTimers()
+    try {
+      return await call(await ensure())
+    } finally {
+      active -= 1
+      watchIdle()
+    }
   }
 
   const open = async (connection: Connection, sessionOptions?: AntigravityACP.NewSessionOptions) => {
@@ -245,89 +310,90 @@ export const make = (options: Options): Interface => {
 
   return {
     groups: () => groups,
-    refresh: async () => {
-      const connection = await ensure()
-      const session = await open(connection)
-      await connection.closeSession(session.sessionId).catch(() => {})
-      return groups
-    },
-    run: async (request, onUpdate, signal) => {
-      const connection = await ensure()
-      const sessionID = request.sessionID
-      if (sessionID !== undefined && request.kind === "compaction" && request.inline && request.history) {
-        const inline = request.inline
-        const history = request.history
-        const held = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
-          const chat = await conversations.get(sessionID)?.catch(() => undefined)
-          if (!chat?.seen) return undefined
-          const seen = chat.seen
-          const fingerprint = history(seen)
-          if (!seen.every((hash, index) => fingerprint[index] === hash)) return undefined
-          // Nobody approves a summary's tools, and the conversation is not continued after it.
-          owners.delete(chat.sessionId)
-          chat.seen = fingerprint
-          chat.spent = true
-          return turn(connection, chat, { ...request, prompt: inline(seen) }, onUpdate, signal)
-        })
-        queues.set(
-          sessionID,
-          held.catch(() => {}),
-        )
-        const result = await held
-        if (result) return result
-      }
-      if (sessionID === undefined || (request.kind !== undefined && request.kind !== "primary")) {
-        // A request outside the conversation gets one of its own, with no one to approve its tools.
+    refresh: () =>
+      use(async (connection) => {
         const session = await open(connection)
-        const chat: Conversation = {
-          sessionId: session.sessionId,
-          toolSignature: "",
-          slug: session.currentModel,
+        await connection.closeSession(session.sessionId).catch(() => {})
+        return groups
+      }),
+    run: (request, onUpdate, signal) =>
+      use(async (connection) => {
+        const sessionID = request.sessionID
+        if (sessionID !== undefined && request.kind === "compaction" && request.inline && request.history) {
+          const inline = request.inline
+          const history = request.history
+          const held = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
+            const chat = await conversations.get(sessionID)?.catch(() => undefined)
+            if (!chat?.seen) return undefined
+            const seen = chat.seen
+            const fingerprint = history(seen)
+            if (!seen.every((hash, index) => fingerprint[index] === hash)) return undefined
+            // Nobody approves a summary's tools, and the conversation is not continued after it.
+            owners.delete(chat.sessionId)
+            chat.seen = fingerprint
+            chat.spent = true
+            return turn(connection, chat, { ...request, prompt: inline(seen) }, onUpdate, signal)
+          })
+          queues.set(
+            sessionID,
+            held.catch(() => {}),
+          )
+          const result = await held
+          if (result) return result
         }
-        try {
-          return await turn(connection, chat, request, onUpdate, signal)
-        } finally {
-          await connection.closeSession(session.sessionId).catch(() => {})
+        if (sessionID === undefined || (request.kind !== undefined && request.kind !== "primary")) {
+          // A request outside the conversation gets one of its own, with no one to approve its tools.
+          const session = await open(connection)
+          const chat: Conversation = {
+            sessionId: session.sessionId,
+            toolSignature: "",
+            slug: session.currentModel,
+          }
+          try {
+            return await turn(connection, chat, request, onUpdate, signal)
+          } finally {
+            await connection.closeSession(session.sessionId).catch(() => {})
+          }
         }
-      }
-      // The turns of one OpenCode session run one after another, across the conversations it moves through.
-      const result = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
-        const offered = request.tools ?? []
-        const signature = toolSignature(offered)
-        let chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
-        let prompt = request.prompt
-        const toolsChanged = chat.seen !== undefined && chat.toolSignature !== signature
-        if (request.history) {
-          const history = request.history(chat.seen)
-          const holds =
-            !toolsChanged &&
-            chat.seen !== undefined &&
-            !chat.spent &&
-            chat.seen.every((hash, index) => history[index] === hash)
-          if (chat.seen !== undefined && !holds) {
+        // The turns of one OpenCode session run one after another, across the conversations it moves through.
+        const result = (queues.get(sessionID) ?? Promise.resolve()).then(async () => {
+          const offered = request.tools ?? []
+          const signature = toolSignature(offered)
+          let chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
+          let prompt = request.prompt
+          const toolsChanged = chat.seen !== undefined && chat.toolSignature !== signature
+          if (request.history) {
+            const history = request.history(chat.seen)
+            const holds =
+              !toolsChanged &&
+              chat.seen !== undefined &&
+              !chat.spent &&
+              chat.seen.every((hash, index) => history[index] === hash)
+            if (chat.seen !== undefined && !holds) {
+              await drop(sessionID)
+              chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
+            }
+            if (!holds && request.seed) prompt = request.seed()
+            chat.seen = request.history(chat.seen)
+          } else if (toolsChanged) {
             await drop(sessionID)
             chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
           }
-          if (!holds && request.seed) prompt = request.seed()
-          chat.seen = request.history(chat.seen)
-        } else if (toolsChanged) {
-          await drop(sessionID)
-          chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
-        }
-        owners.set(chat.sessionId, { sessionID, agent: request.agent })
-        return turn(connection, chat, { ...request, prompt }, onUpdate, signal)
-      })
-      queues.set(
-        sessionID,
-        result.catch(() => {}),
-      )
-      return result
-    },
+          owners.set(chat.sessionId, { sessionID, agent: request.agent })
+          return turn(connection, chat, { ...request, prompt }, onUpdate, signal)
+        })
+        queues.set(
+          sessionID,
+          result.catch(() => {}),
+        )
+        return result
+      }),
     remove: async (sessionID) => {
       queues.delete(sessionID)
       await drop(sessionID)
     },
     close: async () => {
+      clearTimers()
       const current = client
       if (!current) return
       forget(current)

@@ -40,6 +40,7 @@ const SessionPayload = Schema.Struct({
 export class Client {
   private bridge: Promise<AntigravityMcpBridge.Bridge> | undefined
   private readonly tokens = new Map<string, string>()
+  private closing: Promise<void> | undefined
 
   private constructor(
     private readonly connection: ClientSideConnection,
@@ -50,6 +51,7 @@ export class Client {
     /** Whether the agent accepts image content in a prompt. */
     private readonly images: boolean,
     private readonly tools: ToolBridge | undefined,
+    private readonly killGraceMs: number | undefined,
   ) {}
 
   static async start(options: Options = {}): Promise<Client> {
@@ -89,7 +91,7 @@ export class Client {
         clientInfo: options.clientInfo ?? { name: "opencode", version: "0.0.0" },
       })
     } catch (cause) {
-      child.kill("SIGTERM")
+      terminate(child, options.killGraceMs)
       throw new Failed({ message: message(cause), cause })
     }
     const client = new Client(
@@ -103,6 +105,7 @@ export class Client {
       closed,
       initialize.agentCapabilities?.promptCapabilities?.image === true,
       options.tools,
+      options.killGraceMs,
     )
     void closed.then(() => client.closeBridge())
     return client
@@ -262,11 +265,23 @@ export class Client {
     }
   }
 
-  async close(): Promise<void> {
-    await this.closeBridge()
-    this.child.stdin?.end()
-    this.child.kill("SIGTERM")
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    // The bridge finishes closing only once the CLI drops its connections, so the CLI is stopped first.
+    terminate(this.child, this.killGraceMs)
+    this.closing = this.closeBridge()
+    return this.closing
   }
+}
+
+/** Asks the CLI to exit, and kills it when it has not after the grace period. */
+function terminate(child: ChildProcess, graceMs = 5_000) {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const timer = setTimeout(() => child.kill("SIGKILL"), graceMs)
+  timer.unref?.()
+  child.once("exit", () => clearTimeout(timer))
+  child.stdin?.end()
+  child.kill("SIGTERM")
 }
 
 function spawnCLI(options: Options): Promise<ChildProcess> {
