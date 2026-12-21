@@ -1763,7 +1763,9 @@ process.stdin.on("data", (chunk) => {
       expect(prompt).not.toContain("mcp_opencode_subagent")
       expect(prompt).toContain("tools.shell({ command, workdir })")
       expect(prompt).toContain("run_command")
+      expect(prompt).toContain("OPENCODE_ACP=1")
       expect(prompt).toContain("opencode-pty")
+      expect(prompt).toContain("under 9 KB")
     }),
   )
 
@@ -2058,7 +2060,10 @@ process.stdin.on("data", (chunk) => {
           },
         })
         const execJson = (await execRes.json()) as {
-          result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean }
+          result: {
+            content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>
+            isError?: boolean
+          }
         }
         expect(execJson.result.isError).toBeUndefined()
         expect(execJson.result.content).toEqual([
@@ -2089,92 +2094,94 @@ process.stdin.on("data", (chunk) => {
     }),
   )
 
-  it.effect("attaches OpenCode tools on primary turns, reopens if toolset changes, and allows mcp_opencode_* ACP permission", () =>
-    Effect.promise(async () => {
-      const opened: Array<AntigravityACP.NewSessionOptions | undefined> = []
-      const openedIDs: string[] = []
-      const asserted: AntigravitySession.PermissionCheck[] = []
-      let askPermission!: (req: RequestPermissionRequest) => Promise<unknown>
-      const session = AntigravitySession.make({
-        directory: "/repo",
-        assert: async (check) => {
-          asserted.push(check)
-          return true
-        },
-        tools: {
-          call: async () => ({ content: [{ type: "text", text: "ok" }] }),
-        },
-        connect: async (acp) => {
-          askPermission = async (req) => acp.permission!(req)
-          const base = fakeCLI(1, acp.permission)
-          return {
-            ...base.connection,
-            newSession: async (cwd, opts) => {
-              opened.push(opts)
-              const created = await base.connection.newSession(cwd)
-              openedIDs.push(created.sessionId)
-              return created
-            },
-          }
-        },
-      })
-      const toolA: AntigravityACP.OpenCodeTool = {
-        name: "execute",
-        description: "Code Mode",
-        inputSchema: { type: "object", properties: {} },
-      }
-      const toolB: AntigravityACP.OpenCodeTool = {
-        name: "subagent",
-        description: "Subagent",
-        inputSchema: { type: "object", properties: {} },
-      }
-      await session.run(
-        {
-          ...turn("ses_primary"),
-          agent: "build",
-          kind: "primary",
-          tools: [toolA],
-          systemPromptAppend: "OpenCode instructions",
-          history: () => ["g1"],
-        },
-        () => {},
-        signal,
-      )
-      await session.run({ ...turn("ses_primary"), agent: "build", kind: "title" }, () => {}, signal)
-      // Adding a new tool mid-session reopens the ACP conversation so `tools/list` refreshes.
-      await session.run(
-        {
-          ...turn("ses_primary"),
-          agent: "build",
-          kind: "primary",
-          tools: [toolA, toolB],
-          systemPromptAppend: "OpenCode instructions",
-          history: () => ["g1", "g2"],
-          seed: () => [{ kind: "text", text: "seeded" }],
-        },
-        () => {},
-        signal,
-      )
+  it.effect(
+    "attaches OpenCode tools on primary turns, reopens if toolset changes, and allows mcp_opencode_* ACP permission",
+    () =>
+      Effect.promise(async () => {
+        const opened: Array<AntigravityACP.NewSessionOptions | undefined> = []
+        const openedIDs: string[] = []
+        const asserted: AntigravitySession.PermissionCheck[] = []
+        let askPermission!: (req: RequestPermissionRequest) => Promise<unknown>
+        const session = AntigravitySession.make({
+          directory: "/repo",
+          assert: async (check) => {
+            asserted.push(check)
+            return true
+          },
+          tools: {
+            call: async () => ({ content: [{ type: "text", text: "ok" }] }),
+          },
+          connect: async (acp) => {
+            askPermission = async (req) => acp.permission!(req)
+            const base = fakeCLI(1, acp.permission)
+            return {
+              ...base.connection,
+              newSession: async (cwd, opts) => {
+                opened.push(opts)
+                const created = await base.connection.newSession(cwd)
+                openedIDs.push(created.sessionId)
+                return created
+              },
+            }
+          },
+        })
+        const toolA: AntigravityACP.OpenCodeTool = {
+          name: "execute",
+          description: "Code Mode",
+          inputSchema: { type: "object", properties: {} },
+        }
+        const toolB: AntigravityACP.OpenCodeTool = {
+          name: "subagent",
+          description: "Subagent",
+          inputSchema: { type: "object", properties: {} },
+        }
+        await session.run(
+          {
+            ...turn("ses_primary"),
+            agent: "build",
+            kind: "primary",
+            tools: [toolA],
+            systemPromptAppend: "OpenCode instructions",
+            history: () => ["g1"],
+          },
+          () => {},
+          signal,
+        )
+        await session.run({ ...turn("ses_primary"), agent: "build", kind: "title" }, () => {}, signal)
+        // Adding a new tool mid-session reopens the ACP conversation so `tools/list` refreshes.
+        await session.run(
+          {
+            ...turn("ses_primary"),
+            agent: "build",
+            kind: "primary",
+            tools: [toolA, toolB],
+            systemPromptAppend: "OpenCode instructions",
+            history: () => ["g1", "g2"],
+            seed: () => [{ kind: "text", text: "seeded" }],
+          },
+          () => {},
+          signal,
+        )
 
-      expect(opened.length).toBe(3)
-      expect(opened[0]?.sessionID).toBe("ses_primary")
-      expect(opened[0]?.tools.map((t) => t.name)).toEqual(["execute"])
-      expect(opened[0]?.systemPromptAppend).toBe("OpenCode instructions")
-      expect(opened[1]).toBeUndefined()
-      expect(opened[2]?.tools.map((t) => t.name)).toEqual(["execute", "subagent"])
+        expect(opened.length).toBe(3)
+        expect(opened[0]?.sessionID).toBe("ses_primary")
+        expect(opened[0]?.tools.map((t) => t.name)).toEqual(["execute"])
+        expect(opened[0]?.systemPromptAppend).toBe("OpenCode instructions")
+        expect(opened[1]).toBeUndefined()
+        expect(opened[2]?.tools.map((t) => t.name)).toEqual(["execute", "subagent"])
 
-      // Primary conversation allows any mcp_opencode_* tool without double-prompting `assert`.
-      const decision = (await askPermission({
-        sessionId: openedIDs[2]!,
-        toolCall: { toolCallId: "tc-1", kind: "other", title: `Run ${AntigravityACP.MCP_TOOL_PREFIX}execute` },
-        options: [
-          { optionId: "allow", name: "Allow", kind: "allow_once" },
-          { optionId: "deny", name: "Deny", kind: "reject_once" },
-        ],
-      })) as { outcome: { outcome: string; optionId?: string } }
-      expect(decision.outcome).toEqual({ outcome: "selected", optionId: "allow" })
-      expect(asserted).toEqual([])
-    }),
+        // Primary conversation allows any mcp_opencode_* tool without double-prompting `assert`.
+        const decision = (await askPermission({
+          sessionId: openedIDs[2]!,
+          toolCall: { toolCallId: "tc-1", kind: "other", title: `Run ${AntigravityACP.MCP_TOOL_PREFIX}execute` },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        })) as { outcome: { outcome: string; optionId?: string } }
+        expect(decision.outcome).toEqual({ outcome: "selected", optionId: "allow" })
+        expect(asserted).toEqual([])
+      }),
   )
 
   it.effect("makeToolBridge routes calls through HostedTools and converts text and image outputs", () =>

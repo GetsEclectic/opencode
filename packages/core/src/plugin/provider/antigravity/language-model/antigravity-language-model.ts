@@ -615,7 +615,8 @@ export function buildSystemPromptAppend(
         "Prefer these OpenCode tools over Antigravity's built-in equivalents whenever one exists (OpenCode `subagent` over `invoke_subagent`, `question` over `ask_question`, `todowrite` over `update_steps`, and `execute` for OpenCode Code Mode tools such as `artifact_create`, `session_send`, `session_search`, `opencode`, `automation`, `machine`, `generate_image`, `generate_video`, etc.) so tool behavior stays consistent across all OpenCode providers.",
         ...(names.includes("execute")
           ? [
-              "For shell commands, use OpenCode `execute` (`await tools.shell({ command, workdir })`, with `background: true` for long-running commands) instead of Antigravity's built-in `run_command`: `tools.shell` runs inside OpenCode's persistent process daemon (`opencode-pty`) so commands survive planned OpenCode server restarts, whereas built-in `run_command` terminates when `agy acp` exits.",
+              "NEVER call Antigravity's built-in `run_command` inside OpenCode (it is denied when `OPENCODE_ACP=1`). For all shell commands, call OpenCode `execute` directly with `{ code: string, timeout?: number, background?: boolean }` (`await tools.shell({ command, workdir })`, with `background: true` for long-running commands) without reading `execute.json` first: `tools.shell` runs inside OpenCode's persistent process daemon (`opencode-pty`) so commands survive planned OpenCode server restarts, whereas built-in `run_command` terminates when `agy acp` exits.",
+              "Keep `execute` return values under 9 KB (filter, slice, or summarize inside JS before returning) so Antigravity returns results inline instead of spilling to `.system_generated/steps/*/output.txt` and wasting extra `read_file` turns.",
             ]
           : []),
       ].join("\n"),
@@ -685,10 +686,7 @@ function readInstructions(value: unknown): string | readonly InstructionEntry[] 
   if (!Array.isArray(value)) return undefined
   return value.filter(
     (entry): entry is InstructionEntry =>
-      typeof entry === "object" &&
-      entry !== null &&
-      typeof entry.key === "string" &&
-      typeof entry.text === "string",
+      typeof entry === "object" && entry !== null && typeof entry.key === "string" && typeof entry.text === "string",
   )
 }
 
@@ -728,9 +726,7 @@ function normalizeToolCall(
     typeof (args as { description?: unknown }).description === "string"
       ? (args as { description: string }).description
       : undefined
-  const title =
-    description ??
-    (reported.title?.includes(AntigravityACP.MCP_TOOL_PREFIX) ? undefined : reported.title)
+  const title = description ?? (reported.title?.includes(AntigravityACP.MCP_TOOL_PREFIX) ? undefined : reported.title)
   return {
     toolName: resolvedName,
     args,

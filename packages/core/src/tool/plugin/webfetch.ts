@@ -9,15 +9,16 @@ import { Mime } from "../../mime.js"
 import { Permission } from "../../permission.js"
 import { convertHTMLToMarkdown, MAX_MARKDOWN_BYTES } from "../html-markdown.js"
 import { collectBoundedResponseBody } from "../http-body.js"
+import { extractTextFromPDF } from "../pdf-text.js"
 
 export const name = "webfetch"
 export const MAX_RESPONSE_BYTES = MAX_MARKDOWN_BYTES
 export const DEFAULT_TIMEOUT_SECONDS = 30
 export const MAX_TIMEOUT_SECONDS = 120
 
-export const description = `Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default.
+export const description = `Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML (Markdown is the default; PDF URLs return extracted text).
 
-Use a more targeted tool when one is available. This tool is read-only. Large text results may be replaced with a preview while the complete output is retained in managed storage.`
+Use a more targeted tool when one is available. This tool is read-only. If a host returns HTTP 401, 403, or 429, do not retry other URLs on that host - switch to websearch or another source. Large text results may be replaced with a preview while the complete output is retained in managed storage.`
 
 const Timeout = Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(MAX_TIMEOUT_SECONDS))
 
@@ -61,6 +62,22 @@ const isCloudflareChallenge = (error: unknown) => {
   if (!HttpClientError.isHttpClientError(error) || error.reason._tag !== "StatusCodeError") return false
   const response = error.reason.response
   return response.status === 403 && response.headers["cf-mitigated"] === "challenge"
+}
+
+const blockedStatusHint = (error: unknown): Error | undefined => {
+  if (!HttpClientError.isHttpClientError(error) || error.reason._tag !== "StatusCodeError") return undefined
+  const status = error.reason.response.status
+  if (status !== 401 && status !== 403 && status !== 429) return undefined
+  let host = ""
+  try {
+    host = new URL(error.reason.request.url).hostname
+  } catch {
+    host = ""
+  }
+  const suffix = host
+    ? ` - host ${host} blocked automated fetch; do not retry other URLs on ${host}, switch to websearch or another source`
+    : " - host blocked automated fetch; do not retry this host, switch to websearch or another source"
+  return new Error(`${error.message}${suffix}`)
 }
 
 const request = (url: string, format: Format, userAgent = openCodeUserAgent) =>
@@ -154,7 +171,7 @@ export const Plugin = {
                 ...Permission.invocation(context),
               })
 
-              const { body, contentType } = yield* Effect.gen(function* () {
+              const { body, contentType, isPdf } = yield* Effect.gen(function* () {
                 const check = (next: string) =>
                   permission.assertNotDenied({
                     action: name,
@@ -164,20 +181,42 @@ export const Plugin = {
                   })
                 const response = yield* execute(http, check, url, input.format).pipe(
                   Effect.catchIf(isCloudflareChallenge, () => execute(http, check, url, input.format, "opencode")),
+                  Effect.mapError((error) => blockedStatusHint(error) ?? error),
                 )
                 const contentType = response.headers["content-type"] || ""
                 const mime = Mime.essence(contentType)
                 if (isImageAttachment(mime))
                   return yield* Effect.fail(new Error(`Unsupported fetched image content type: ${mime}`))
-                if (!Mime.isTextual(mime))
+                const isPdfMime = mime === "application/pdf"
+                const isOctetStream = mime === "application/octet-stream"
+                if (!Mime.isTextual(mime) && !isPdfMime && !isOctetStream)
                   return yield* Effect.fail(new Error(`Unsupported fetched file content type: ${mime}`))
-                return { body: yield* collectBody(response), contentType }
+                const body = yield* collectBody(response)
+                if (isOctetStream) {
+                  const detected = Mime.detect(body)
+                  if (detected === "application/pdf") return { body, contentType: "application/pdf", isPdf: true }
+                  if (detected !== "text/plain")
+                    return yield* Effect.fail(new Error(`Unsupported fetched file content type: ${mime}`))
+                  return { body, contentType: "text/plain", isPdf: false }
+                }
+                return { body, contentType, isPdf: isPdfMime }
               }).pipe(
                 Effect.timeoutOrElse({
                   duration: Duration.seconds(input.timeout ?? DEFAULT_TIMEOUT_SECONDS),
                   orElse: () => Effect.fail(new Error("Request timed out")),
                 }),
               )
+              if (isPdf) {
+                const output = yield* Effect.try({
+                  try: () => extractTextFromPDF(body, MAX_RESPONSE_BYTES),
+                  catch: (error) => error,
+                })
+                if (!output)
+                  return yield* Effect.fail(
+                    new Error("Unable to extract text from PDF (scanned/image-only, encrypted, or malformed PDF)"),
+                  )
+                return { output: { contentType, output }, content: output, metadata: { contentType } }
+              }
               const content = new TextDecoder().decode(body)
               const output = yield* Effect.try({
                 try: () => convert(content, contentType, input.format),

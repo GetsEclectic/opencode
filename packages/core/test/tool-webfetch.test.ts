@@ -10,6 +10,7 @@ import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { Permission } from "@opencode/core/permission"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
+import { deflateSync } from "node:zlib"
 import { WebFetchTool } from "@opencode/core/tool/plugin/webfetch"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { testEffect } from "./lib/effect"
@@ -661,22 +662,83 @@ describe("WebFetchTool registration", () => {
     }),
   )
 
-  it.effect("keeps images and files unsupported until typed outcomes can carry attachments", () =>
-    Effect.gen(function* () {
-      reset()
-      const registry = yield* Tool.Service
-      respond = () => Effect.succeed(new Response("png", { headers: { "content-type": "image/png" } }))
-      expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/image", format: "html" }))).toEqual({
-        status: "error",
-        error: { type: "unknown", message: "Unsupported fetched image content type: image/png" },
-      })
+  it.effect(
+    "keeps images and opaque binary files unsupported while extracting text from PDFs and textual octet-streams",
+    () =>
+      Effect.gen(function* () {
+        reset()
+        const registry = yield* Tool.Service
+        respond = () => Effect.succeed(new Response("png", { headers: { "content-type": "image/png" } }))
+        expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/image", format: "html" }))).toEqual({
+          status: "error",
+          error: { type: "unknown", message: "Unsupported fetched image content type: image/png" },
+        })
 
-      respond = () => Effect.succeed(new Response("pdf", { headers: { "content-type": "application/pdf" } }))
-      expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/file", format: "html" }))).toEqual({
-        status: "error",
-        error: { type: "unknown", message: "Unsupported fetched file content type: application/pdf" },
-      })
-    }),
+        respond = () =>
+          Effect.succeed(new Response("zip", { headers: { "content-type": "application/x-zip-compressed" } }))
+        expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/archive.zip", format: "text" }))).toEqual({
+          status: "error",
+          error: { type: "unknown", message: "Unsupported fetched file content type: application/x-zip-compressed" },
+        })
+
+        const plainPdf =
+          "%PDF-1.4\n1 0 obj << /Length 44 >>\nstream\nBT /F1 12 Tf (Hello PDF world) Tj ET\nendstream\nendobj\n%%EOF"
+        respond = () => Effect.succeed(new Response(plainPdf, { headers: { "content-type": "application/pdf" } }))
+        expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/manual.pdf", format: "markdown" }))).toEqual({
+          status: "completed",
+          output: { contentType: "application/pdf", output: "Hello PDF world" },
+          content: [{ type: "text", text: "Hello PDF world" }],
+          metadata: { contentType: "application/pdf" },
+        })
+
+        const compressed = deflateSync(Buffer.from("BT /F1 12 Tf [(Flate) -200 (PDF) -180 (text)] TJ ET"))
+        const flatePdf = Buffer.concat([
+          Buffer.from(`%PDF-1.4\n1 0 obj << /Filter /FlateDecode /Length ${compressed.length} >>\nstream\n`),
+          compressed,
+          Buffer.from("\nendstream\nendobj\n%%EOF"),
+        ])
+        respond = () =>
+          Effect.succeed(new Response(flatePdf, { headers: { "content-type": "application/octet-stream" } }))
+        expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/download.bin", format: "text" }))).toEqual({
+          status: "completed",
+          output: { contentType: "application/pdf", output: "Flate PDF text" },
+          content: [{ type: "text", text: "Flate PDF text" }],
+          metadata: { contentType: "application/pdf" },
+        })
+
+        respond = () =>
+          Effect.succeed(
+            new Response("<project><version>1.2.3</version></project>", {
+              headers: { "content-type": "application/octet-stream" },
+            }),
+          )
+        expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/artifact.pom", format: "text" }))).toEqual({
+          status: "completed",
+          output: { contentType: "text/plain", output: "<project><version>1.2.3</version></project>" },
+          content: [{ type: "text", text: "<project><version>1.2.3</version></project>" }],
+          metadata: { contentType: "text/plain" },
+        })
+
+        respond = () =>
+          Effect.succeed(
+            new Response(new Uint8Array([0x00, 0x01, 0x02, 0xff]), {
+              headers: { "content-type": "application/octet-stream" },
+            }),
+          )
+        expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/raw.bin", format: "text" }))).toEqual({
+          status: "error",
+          error: { type: "unknown", message: "Unsupported fetched file content type: application/octet-stream" },
+        })
+
+        respond = () => Effect.succeed(new Response("not-a-pdf", { headers: { "content-type": "application/pdf" } }))
+        expect(yield* executeTool(registry, call({ url: "https://1.1.1.1/broken.pdf", format: "html" }))).toEqual({
+          status: "error",
+          error: {
+            type: "unknown",
+            message: "Unable to extract text from PDF (scanned/image-only, encrypted, or malformed PDF)",
+          },
+        })
+      }),
   )
 
   it.effect("retries Cloudflare challenges with an honest user agent", () =>
@@ -710,7 +772,10 @@ describe("WebFetchTool registration", () => {
 
       expect(yield* executeTool(registry, call({ url, format: "text" }))).toEqual({
         status: "error",
-        error: { type: "unknown", message: `StatusCode: non 2xx status code (403 GET ${url})` },
+        error: {
+          type: "unknown",
+          message: `StatusCode: non 2xx status code (403 GET ${url}) - host example.com blocked automated fetch; do not retry other URLs on example.com, switch to websearch or another source`,
+        },
       })
       expect(requests).toHaveLength(1)
       expect(requests[0]?.headers["user-agent"]).toBe(webFetchUserAgent)
