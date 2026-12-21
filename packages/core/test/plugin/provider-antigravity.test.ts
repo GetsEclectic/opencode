@@ -1070,6 +1070,36 @@ describe("AntigravitySession", () => {
     }),
   )
 
+  it.effect("passes OPENCODE_ACP=1 in the spawned CLI environment", () =>
+    Effect.promise(async () => {
+      const envCli = `
+process.stdin.on("data", (chunk) => {
+  const request = JSON.parse(String(chunk))
+  console.log(JSON.stringify({
+    jsonrpc: "2.0",
+    id: request.id,
+    result: {
+      protocolVersion: 1,
+      agentCapabilities: {},
+      agentInfo: { name: process.env.OPENCODE_ACP ?? "missing", version: "1" },
+    },
+  }))
+})
+`
+      const client = await AntigravityACPClient.Client.start({
+        command: process.execPath,
+        args: ["-e", envCli],
+        killGraceMs: 50,
+      })
+      try {
+        expect(client.agent.name).toBe("1")
+      } finally {
+        await client.close()
+        await client.closed
+      }
+    }),
+  )
+
   it.effect(
     "sends the whole history to a conversation that has not seen it, and only the latest message otherwise",
     () =>
@@ -1731,6 +1761,20 @@ describe("AntigravitySession", () => {
       expect(prompt).toContain("MCP server (execute, subagent)")
       expect(prompt).toContain("mcp_opencode_<id>_execute")
       expect(prompt).not.toContain("mcp_opencode_subagent")
+      expect(prompt).toContain("tools.shell({ command, workdir })")
+      expect(prompt).toContain("run_command")
+      expect(prompt).toContain("opencode-pty")
+    }),
+  )
+
+  it.effect("omits tools.shell guidance when execute is not offered", () =>
+    Effect.sync(() => {
+      const prompt = AntigravityLanguageModel.buildSystemPromptAppend([
+        { name: "subagent", description: "Spawn subagent", inputSchema: { type: "object", properties: {} } },
+      ])
+      expect(prompt).toContain("MCP server (subagent)")
+      expect(prompt).not.toContain("tools.shell")
+      expect(prompt).not.toContain("run_command")
     }),
   )
 

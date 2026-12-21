@@ -613,6 +613,11 @@ export function buildSystemPromptAppend(
         "<runtime_info>You are running inside OpenCode. Mention this only when asked.</runtime_info>",
         `OpenCode exposes its full toolset on the \`opencode\` MCP server (${names.join(", ")}); they appear as \`mcp_opencode_*\` tools, possibly with a server id segment such as \`mcp_opencode_<id>_execute\`.`,
         "Prefer these OpenCode tools over Antigravity's built-in equivalents whenever one exists (OpenCode `subagent` over `invoke_subagent`, `question` over `ask_question`, `todowrite` over `update_steps`, and `execute` for OpenCode Code Mode tools such as `artifact_create`, `session_send`, `session_search`, `opencode`, `automation`, `machine`, `generate_image`, `generate_video`, etc.) so tool behavior stays consistent across all OpenCode providers.",
+        ...(names.includes("execute")
+          ? [
+              "For shell commands, use OpenCode `execute` (`await tools.shell({ command, workdir })`, with `background: true` for long-running commands) instead of Antigravity's built-in `run_command`: `tools.shell` runs inside OpenCode's persistent process daemon (`opencode-pty`) so commands survive planned OpenCode server restarts, whereas built-in `run_command` terminates when `agy acp` exits.",
+            ]
+          : []),
       ].join("\n"),
     })
   }

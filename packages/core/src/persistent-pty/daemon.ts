@@ -195,6 +195,41 @@ export interface DaemonTransport {
   readonly subscribe: (id: number, input: SubscribeInput) => Effect.Effect<DaemonAttachment, DaemonError>
 }
 
+export function daemonSpawnArgs(
+  executable: string,
+  root: string,
+  id: string,
+  options: {
+    readonly platform?: NodeJS.Platform
+    readonly systemdScope?: boolean
+  } = {},
+): { readonly command: string; readonly args: string[]; readonly scoped: boolean } {
+  const directArgs = ["daemon", "--runtime-dir", root, "--name", id]
+  const platform = options.platform ?? process.platform
+  const systemdScope = options.systemdScope ?? process.env.OPENCODE_PTY_SYSTEMD_SCOPE === "1"
+  if (platform === "linux" && systemdScope) {
+    const unit = `opencode-pty-${id.replace(/[^a-zA-Z0-9_.:@-]/g, "-")}`
+    return {
+      command: "systemd-run",
+      args: [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--unit",
+        unit,
+        "--description",
+        "OpenCode persistent PTY daemon",
+        "--",
+        executable,
+        ...directArgs,
+      ],
+      scoped: true,
+    }
+  }
+  return { command: executable, args: directArgs, scoped: false }
+}
+
 export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport")(function* (
   root: string,
   initialID: string,
@@ -267,55 +302,77 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
     return decoded
   })
 
+  const launchDaemon = (command: string, args: readonly string[]) =>
+    Effect.gen(function* () {
+      let exitedNonZero = false
+      const child = yield* Effect.tryPromise({
+        try: () =>
+          new Promise<ReturnType<typeof spawn>>((resolve, reject) => {
+            const child = spawn(command, args, {
+              detached: true,
+              windowsHide: true,
+              stdio: "ignore",
+            })
+            child.once("spawn", () => {
+              child.unref()
+              resolve(child)
+            })
+            child.once("error", reject)
+          }),
+        catch: (cause) => failure("spawn", cause),
+      })
+      return yield* Effect.gen(function* () {
+        const deadline = Date.now() + 5_000
+        let last: DaemonError | undefined
+        while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+          const found = yield* discover().pipe(
+            Effect.map((value) => ({ value })),
+            Effect.catch((error) => {
+              // The binary we just started speaks another protocol: waiting longer cannot help.
+              if (error.kind === "protocol" && error.pid !== undefined && error.pid === child.pid) {
+                incompatible = error
+                return Effect.fail(error)
+              }
+              last = error
+              return Effect.succeed(undefined)
+            }),
+          )
+          if (found) {
+            yield* claim(found.value)
+            return found.value
+          }
+          yield* Effect.sleep(50)
+        }
+        if (child.exitCode !== null && child.exitCode !== 0) exitedNonZero = true
+        return yield* Effect.fail(
+          last ?? new DaemonError({ kind: "connect", message: "opencode-pty did not become ready" }),
+        )
+      }).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            child.kill("SIGTERM")
+          }),
+        ),
+        Effect.mapError((error) => ({ error, exitedNonZero })),
+      )
+    }).pipe(Effect.mapError((err) => (err instanceof DaemonError ? { error: err, exitedNonZero: false } : err)))
+
   const spawnDaemon = Effect.fn("PersistentPty.daemon.spawn")(function* () {
     const executable = yield* Effect.tryPromise({ try: binary, catch: (cause) => failure("spawn", cause) })
-    const child = yield* Effect.tryPromise({
-      try: () =>
-        new Promise<ReturnType<typeof spawn>>((resolve, reject) => {
-          const child = spawn(executable, ["daemon", "--runtime-dir", root, "--name", id], {
-            detached: true,
-            windowsHide: true,
-            stdio: "ignore",
-          })
-          child.once("spawn", () => {
-            child.unref()
-            resolve(child)
-          })
-          child.once("error", reject)
-        }),
-      catch: (cause) => failure("spawn", cause),
-    })
-    return yield* Effect.gen(function* () {
-      const deadline = Date.now() + 5_000
-      let last: DaemonError | undefined
-      while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
-        const found = yield* discover().pipe(
-          Effect.map((value) => ({ value })),
-          Effect.catch((error) => {
-            // The binary we just started speaks another protocol: waiting longer cannot help.
-            if (error.kind === "protocol" && error.pid !== undefined && error.pid === child.pid) {
-              incompatible = error
-              return Effect.fail(error)
-            }
-            last = error
-            return Effect.succeed(undefined)
-          }),
-        )
-        if (found) {
-          yield* claim(found.value)
-          return found.value
-        }
-        yield* Effect.sleep(50)
-      }
-      return yield* Effect.fail(
-        last ?? new DaemonError({ kind: "connect", message: "opencode-pty did not become ready" }),
-      )
-    }).pipe(
-      Effect.onError(() =>
-        Effect.sync(() => {
-          child.kill("SIGTERM")
-        }),
-      ),
+    const spec = daemonSpawnArgs(executable, root, id)
+    if (!spec.scoped) {
+      return yield* launchDaemon(spec.command, spec.args).pipe(Effect.mapError(({ error }) => error))
+    }
+    return yield* launchDaemon(spec.command, spec.args).pipe(
+      Effect.catch(({ error, exitedNonZero }) => {
+        // Never fall back on a protocol mismatch; only fall back when systemd-run failed to spawn or exited non-zero.
+        if (error === incompatible || error.kind === "protocol") return Effect.fail(error)
+        if (error.kind !== "spawn" && !exitedNonZero) return Effect.fail(error)
+        const direct = daemonSpawnArgs(executable, root, id, { systemdScope: false })
+        return Effect.logWarning("systemd-run scope launch failed; falling back to direct opencode-pty spawn", {
+          cause: error.message,
+        }).pipe(Effect.andThen(launchDaemon(direct.command, direct.args).pipe(Effect.mapError(({ error: e }) => e))))
+      }),
     )
   })
 

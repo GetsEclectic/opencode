@@ -288,6 +288,7 @@ function spawnCLI(options: Options): Promise<ChildProcess> {
   return new Promise<ChildProcess>((resolve, reject) => {
     const proc = spawn(options.command ?? "agy", options.args ?? ["acp"], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, OPENCODE_ACP: "1" },
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     })
     let started = false

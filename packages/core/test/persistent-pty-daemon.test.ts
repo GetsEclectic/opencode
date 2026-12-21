@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import net from "node:net"
 import path from "node:path"
 import { Effect, Fiber } from "effect"
-import { makeDaemonTransport } from "../src/persistent-pty/daemon"
+import { daemonSpawnArgs, makeDaemonTransport } from "../src/persistent-pty/daemon"
 import { frame, listen, pong, temporaryDirectory, terminal, writeRegistration } from "./fixture/persistent-pty-daemon"
 import { it } from "./lib/effect"
 
@@ -335,3 +335,216 @@ if (process.platform !== "win32")
       expect(count.trim().split("\n")).toHaveLength(1)
     }),
   )
+
+it.live("builds systemd-run scope args only on linux when OPENCODE_PTY_SYSTEMD_SCOPE=1", () =>
+  Effect.sync(() => {
+    expect(
+      daemonSpawnArgs("/usr/bin/opencode-pty", "/run/pty", "my id/1", { platform: "linux", systemdScope: true }),
+    ).toEqual({
+      command: "systemd-run",
+      args: [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--unit",
+        "opencode-pty-my-id-1",
+        "--description",
+        "OpenCode persistent PTY daemon",
+        "--",
+        "/usr/bin/opencode-pty",
+        "daemon",
+        "--runtime-dir",
+        "/run/pty",
+        "--name",
+        "my id/1",
+      ],
+      scoped: true,
+    })
+
+    expect(
+      daemonSpawnArgs("/usr/bin/opencode-pty", "/run/pty", "daemon", { platform: "linux", systemdScope: false }),
+    ).toEqual({
+      command: "/usr/bin/opencode-pty",
+      args: ["daemon", "--runtime-dir", "/run/pty", "--name", "daemon"],
+      scoped: false,
+    })
+
+    expect(
+      daemonSpawnArgs("/usr/bin/opencode-pty", "/run/pty", "daemon", { platform: "darwin", systemdScope: true }),
+    ).toEqual({
+      command: "/usr/bin/opencode-pty",
+      args: ["daemon", "--runtime-dir", "/run/pty", "--name", "daemon"],
+      scoped: false,
+    })
+  }),
+)
+
+if (process.platform === "linux") {
+  const withScopeEnv = (pathValue: string) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const prevScope = process.env.OPENCODE_PTY_SYSTEMD_SCOPE
+        const prevPath = process.env.PATH
+        process.env.OPENCODE_PTY_SYSTEMD_SCOPE = "1"
+        process.env.PATH = pathValue
+        return { prevScope, prevPath }
+      }),
+      ({ prevScope, prevPath }) =>
+        Effect.sync(() => {
+          if (prevScope === undefined) delete process.env.OPENCODE_PTY_SYSTEMD_SCOPE
+          else process.env.OPENCODE_PTY_SYSTEMD_SCOPE = prevScope
+          if (prevPath === undefined) delete process.env.PATH
+          else process.env.PATH = prevPath
+        }),
+    )
+
+  const writeFakeDaemonBinary = (binaryPath: string, socketPath: string, recordPath: string) =>
+    writeFile(
+      binaryPath,
+      [
+        `#!${process.execPath}`,
+        `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs"`,
+        `import path from "node:path"`,
+        `const args = process.argv.slice(2)`,
+        `appendFileSync(${JSON.stringify(recordPath)}, JSON.stringify(args) + "\\n")`,
+        `const dir = path.join(args[2], args[4])`,
+        `mkdirSync(dir, { recursive: true })`,
+        `writeFileSync(path.join(dir, "service.json"), JSON.stringify({ instance_id: "test", pid: ${process.pid}, protocol: 9, socket: ${JSON.stringify(socketPath)}, token: "test", features: [] }))`,
+        `setTimeout(() => process.exit(0), 5000)`,
+      ].join("\n"),
+      { mode: 0o755 },
+    )
+
+  it.live("launches opencode-pty through systemd-run --user --scope when OPENCODE_PTY_SYSTEMD_SCOPE=1", () =>
+    Effect.gen(function* () {
+      const base = yield* temporaryDirectory()
+      const binDir = path.join(base, "bin")
+      const runtime = path.join(base, "runtime")
+      const socketPath = path.join(base, "daemon.sock")
+      const fakeDaemonBin = path.join(base, "fake-opencode-pty")
+      const systemdArgsLog = path.join(base, "systemd-args.json")
+      const daemonArgsLog = path.join(base, "daemon-args.log")
+      yield* Effect.promise(() => mkdir(binDir))
+      yield* listen(socketPath, (_socket, request) => {
+        if (request.op === "ping") return pong
+        return { type: "processes", processes: [] }
+      })
+      yield* Effect.promise(() => writeFakeDaemonBinary(fakeDaemonBin, socketPath, daemonArgsLog))
+      yield* Effect.promise(() =>
+        writeFile(
+          path.join(binDir, "systemd-run"),
+          [
+            `#!${process.execPath}`,
+            `import { writeFileSync } from "node:fs"`,
+            `import { spawnSync } from "node:child_process"`,
+            `const args = process.argv.slice(2)`,
+            `writeFileSync(${JSON.stringify(systemdArgsLog)}, JSON.stringify(args))`,
+            `const sep = args.indexOf("--")`,
+            `const result = spawnSync(args[sep + 1], args.slice(sep + 2), { stdio: "ignore" })`,
+            `process.exit(result.status ?? 1)`,
+          ].join("\n"),
+          { mode: 0o755 },
+        ),
+      )
+
+      yield* withScopeEnv(`${binDir}:${process.env.PATH ?? ""}`)
+      const daemon = yield* makeDaemonTransport(runtime, "daemon", () => Promise.resolve(fakeDaemonBin))
+      expect(yield* daemon.request({ op: "list" }, true)).toEqual({ type: "processes", processes: [] })
+
+      const captured = JSON.parse(yield* Effect.promise(() => Bun.file(systemdArgsLog).text()))
+      expect(captured).toEqual([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--unit",
+        "opencode-pty-daemon",
+        "--description",
+        "OpenCode persistent PTY daemon",
+        "--",
+        fakeDaemonBin,
+        "daemon",
+        "--runtime-dir",
+        runtime,
+        "--name",
+        "daemon",
+      ])
+    }),
+  )
+
+  it.live("falls back to direct spawn when systemd-run exits non-zero or is missing", () =>
+    Effect.gen(function* () {
+      for (const mode of ["exit-nonzero", "missing"] as const) {
+        const base = yield* temporaryDirectory()
+        const binDir = path.join(base, "bin")
+        const runtime = path.join(base, "runtime")
+        const socketPath = path.join(base, "daemon.sock")
+        const fakeDaemonBin = path.join(base, "fake-opencode-pty")
+        const daemonArgsLog = path.join(base, "daemon-args.log")
+        yield* Effect.promise(() => mkdir(binDir))
+        yield* listen(socketPath, (_socket, request) => {
+          if (request.op === "ping") return pong
+          return { type: "processes", processes: [] }
+        })
+        yield* Effect.promise(() => writeFakeDaemonBinary(fakeDaemonBin, socketPath, daemonArgsLog))
+        if (mode === "exit-nonzero") {
+          yield* Effect.promise(() =>
+            writeFile(path.join(binDir, "systemd-run"), "#!/bin/sh\nexit 1\n", { mode: 0o755 }),
+          )
+        }
+
+        yield* withScopeEnv(binDir)
+        const daemon = yield* makeDaemonTransport(runtime, "daemon", () => Promise.resolve(fakeDaemonBin))
+        expect(yield* daemon.request({ op: "list" }, true)).toEqual({ type: "processes", processes: [] })
+
+        const lines = (yield* Effect.promise(() => Bun.file(daemonArgsLog).text())).trim().split("\n")
+        expect(lines).toHaveLength(1)
+        expect(JSON.parse(lines[0])).toEqual(["daemon", "--runtime-dir", runtime, "--name", "daemon"])
+      }
+    }),
+  )
+
+  it.live("does not fall back to direct spawn on a protocol mismatch under systemd-run", () =>
+    Effect.gen(function* () {
+      const base = yield* temporaryDirectory()
+      const binDir = path.join(base, "bin")
+      const runtime = path.join(base, "runtime")
+      const spawns = path.join(base, "spawns")
+      const binary = path.join(base, "old-opencode-pty")
+      yield* Effect.promise(() => mkdir(binDir))
+      yield* Effect.promise(() =>
+        writeFile(
+          binary,
+          [
+            "#!/bin/sh",
+            `echo spawn >> ${JSON.stringify(spawns)}`,
+            'mkdir -p "$3/$5"',
+            `printf '{"instance_id":"old","pid":%s,"protocol":7,"socket":"none","token":"t","features":[]}' $$ > "$3/$5/service.json"`,
+            "exec sleep 30",
+          ].join("\n"),
+          { mode: 0o755 },
+        ),
+      )
+      yield* Effect.promise(() =>
+        writeFile(
+          path.join(binDir, "systemd-run"),
+          [
+            "#!/bin/sh",
+            'while [ "$1" != "--" ]; do shift; done',
+            "shift",
+            'exec "$@"',
+          ].join("\n"),
+          { mode: 0o755 },
+        ),
+      )
+
+      yield* withScopeEnv(`${binDir}:${process.env.PATH ?? ""}`)
+      const daemon = yield* makeDaemonTransport(runtime, "daemon", () => Promise.resolve(binary))
+      const error = yield* daemon.request({ op: "list", mode: "pipe" }, true).pipe(Effect.flip)
+      expect(error.kind).toBe("protocol")
+      const count = yield* Effect.promise(() => Bun.file(spawns).text())
+      expect(count.trim().split("\n")).toHaveLength(1)
+    }),
+  )
+}
