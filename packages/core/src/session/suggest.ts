@@ -122,6 +122,28 @@ export function parse(reply: string): string[] {
 /** Automated user messages (timers, hooks, relayed results) rather than something the user typed. */
 const AUTOMATED_PREFIXES = ["From session ", "[Wake", "Timer ", "<background-result", "Automation "]
 
+/** Root session IDs reserved for automated/factory/cron flows with no human typing into them. */
+export const AUTOMATED_SESSION_PREFIXES = [
+  "ses_factory_",
+  "ses_alert_",
+  "ses_cut_",
+  "ses_digest_",
+  "ses_dell_nudge",
+  "ses_shepherd_",
+] as const
+
+/** Sessions that should never generate reply suggestions: missing, subagents, archived, `bk-*`, or automated IDs. */
+export function shouldSkip(
+  session:
+    | (Pick<SessionSchema.Info, "id" | "parentID" | "title"> & { readonly time?: { readonly archived?: unknown } })
+    | undefined,
+): boolean {
+  if (!session || session.parentID) return true
+  if (session.time?.archived !== undefined && session.time?.archived !== null) return true
+  if (session.title?.startsWith("bk-")) return true
+  return AUTOMATED_SESSION_PREFIXES.some((prefix) => session.id.startsWith(prefix))
+}
+
 export function isAutomatedUser(message: SessionMessage.User): boolean {
   const metadata = message.metadata
   if (metadata?.automation || metadata?.synthetic || metadata?.["anomaly.session"]) return true
@@ -568,8 +590,8 @@ export const layer = Layer.effect(
     const generate = Effect.fn("SessionSuggest.generate")(function* (sessionID: SessionSchema.ID) {
       if (!enabled(yield* config.entries())) return
       const session = yield* store.get(sessionID)
-      // Subagent sessions have no user typing into them.
-      if (!session || session.parentID) return
+      // Skip missing, subagents, archived sessions, bk-* eval/judge runs, and automated/factory/cron sessions.
+      if (!session || shouldSkip(session)) return
       const messages = yield* store.context(sessionID)
       const last = messages.findLast((message) => message.type === "assistant" || message.type === "user")
       if (last?.type !== "assistant") return
@@ -582,16 +604,20 @@ export const layer = Layer.effect(
       const text = prompt(conversation)
       const startedAt = Date.now()
       let usedModel = selection.selected
-      let fallbackUsed = false
+      let fallbackUsed = Boolean(selection.fallbackUsed)
       let reply = yield* attempt({ session, agent: selection.agent, text, model: selection.selected })
-      if (
-        reply === undefined &&
-        selection.primary &&
-        !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
-      ) {
-        usedModel = selection.primary
+      const fallbacks =
+        selection.fallbacks ??
+        (selection.primary &&
+        !isDeepStrictEqual(selection.selected.ref, selection.primary.ref) &&
+        SessionContext.isSafeFallback(selection.selected.ref, selection.primary.ref)
+          ? [selection.primary]
+          : [])
+      for (const fallback of fallbacks) {
+        if (reply !== undefined) break
+        usedModel = fallback
         fallbackUsed = true
-        reply = yield* attempt({ session, agent: selection.agent, text, model: selection.primary })
+        reply = yield* attempt({ session, agent: selection.agent, text, model: fallback })
       }
       const parsed = parse(reply ?? "")
       const offeredAt = Date.now()

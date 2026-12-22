@@ -2114,6 +2114,96 @@ process.stdin.on("data", (chunk) => {
     }),
   )
 
+  it.effect("capExecuteText leaves <=8000 B unchanged and truncates larger outputs safely", () =>
+    Effect.sync(() => {
+      const encoder = new TextEncoder()
+      const decoder = new TextDecoder("utf-8", { fatal: true })
+      const exact = "x".repeat(AntigravityMcpBridge.MAX_EXECUTE_BYTES)
+      expect(AntigravityMcpBridge.capExecuteText(exact)).toBe(exact)
+      expect(AntigravityMcpBridge.capExecuteText("short")).toBe("short")
+
+      const big = `HEAD_MARKER_${"a".repeat(12_000)}_TAIL_MARKER`
+      const originalBytes = encoder.encode(big).byteLength
+      const capped = AntigravityMcpBridge.capExecuteText(big)
+      expect(encoder.encode(capped).byteLength).toBeLessThanOrEqual(AntigravityMcpBridge.MAX_EXECUTE_BYTES)
+      expect(capped).toContain("HEAD_MARKER_")
+      expect(capped).toContain("_TAIL_MARKER")
+      expect(capped).toContain(`${originalBytes} bytes`)
+
+      for (const pad of [0, 1, 2, 3]) {
+        const prefix = "z".repeat(pad)
+        const multibyte = `${prefix}${"🚀".repeat(1_500)}${"中".repeat(1_500)}${prefix}`
+        const result = AntigravityMcpBridge.capExecuteText(multibyte)
+        const encoded = encoder.encode(result)
+        expect(encoded.byteLength).toBeLessThanOrEqual(AntigravityMcpBridge.MAX_EXECUTE_BYTES)
+        expect(decoder.decode(encoded)).toBe(result)
+        expect(result).toContain(`${encoder.encode(multibyte).byteLength} bytes`)
+      }
+    }),
+  )
+
+  it.effect("caps oversized execute tool responses over MCP while leaving non-execute tools untouched", () =>
+    Effect.promise(async () => {
+      const encoder = new TextEncoder()
+      const hugeExecute = `EXEC_HEAD_${"e".repeat(15_000)}_EXEC_TAIL`
+      const hugeOther = `OTHER_HEAD_${"o".repeat(15_000)}_OTHER_TAIL`
+      const bridge = await AntigravityMcpBridge.start({
+        call: async (_sessionID, name) => {
+          if (name === "execute") {
+            return {
+              content: [
+                { type: "text", text: hugeExecute.slice(0, 7_500) },
+                { type: "text", text: hugeExecute.slice(7_500) },
+                { type: "image", mimeType: "image/png", data: "QUJD" },
+              ],
+            }
+          }
+          return { content: [{ type: "text", text: hugeOther }] }
+        },
+      })
+      try {
+        const tools: AntigravityACP.OpenCodeTool[] = [
+          { name: "execute", description: "Code Mode", inputSchema: { type: "object", properties: {} } },
+          { name: "other", description: "Other tool", inputSchema: { type: "object", properties: {} } },
+        ]
+        const reg = bridge.register({ sessionID: "ses_cap", tools })
+        const rpc = async (body: unknown) =>
+          (
+            await fetch(reg.url, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            })
+          ).json() as Promise<{
+            result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }> }
+          }>
+
+        const execJson = await rpc({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "execute", arguments: {} },
+        })
+        expect(execJson.result.content).toHaveLength(2)
+        const execText = execJson.result.content[0]?.text ?? ""
+        expect(encoder.encode(execText).byteLength).toBeLessThanOrEqual(AntigravityMcpBridge.MAX_EXECUTE_BYTES)
+        expect(execText).toContain("EXEC_HEAD_")
+        expect(execText).toContain("_EXEC_TAIL")
+        expect(execJson.result.content[1]).toEqual({ type: "image", mimeType: "image/png", data: "QUJD" })
+
+        const otherJson = await rpc({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "other", arguments: {} },
+        })
+        expect(otherJson.result.content[0]?.text).toBe(hugeOther)
+      } finally {
+        await bridge.close()
+      }
+    }),
+  )
+
   it.effect(
     "attaches OpenCode tools on primary turns, reopens if toolset changes, and allows mcp_opencode_* ACP permission",
     () =>

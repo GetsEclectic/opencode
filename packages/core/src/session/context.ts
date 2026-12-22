@@ -1,6 +1,7 @@
 export * as SessionContext from "./context.js"
 
 import { Model } from "../model.js"
+import { Provider } from "@opencode/schema/provider"
 import { Permission } from "../permission.js"
 import { Context, Effect, Layer } from "effect"
 import { Agent } from "../agent.js"
@@ -85,6 +86,8 @@ export interface Interface {
         readonly agent: Agent.Info
         readonly primary: SessionRunnerModel.Resolved | undefined
         readonly selected: SessionRunnerModel.Resolved
+        readonly fallbacks?: readonly SessionRunnerModel.Resolved[]
+        readonly fallbackUsed?: boolean
       }
     | undefined
   >
@@ -134,13 +137,28 @@ const layer = Layer.effect(
     ) {
       const agent = yield* agents.get(agentID)
       if (!agent) return
+      const resolveRef = (ref: Model.Ref) =>
+        resolveModel({ ...session, model: ref }, { kind: "title", agent: agent.id }).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
       const primary = yield* resolveModel(session, { kind: "title", agent: agent.id }).pipe(
         Effect.orElseSucceed(() => undefined),
       )
+      const agentModelInfo = agent.model ? yield* model.get(agent.model.providerID, agent.model.id) : undefined
+      const agentModelRef = agent.model
+        ? Model.Ref.make({
+            providerID: agent.model.providerID,
+            id: agent.model.id,
+            ...(agent.model.variant
+              ? { variant: agent.model.variant }
+              : agentModelInfo && minimalVariant(agentModelInfo)
+                ? { variant: minimalVariant(agentModelInfo) }
+                : {}),
+          })
+        : undefined
       const candidate = yield* Effect.gen(function* () {
         if (agent.model) {
-          const info = yield* model.get(agent.model.providerID, agent.model.id)
-          return info && { info, variant: agent.model.variant ?? minimalVariant(info) }
+          return agentModelInfo && { info: agentModelInfo, variant: agent.model.variant ?? minimalVariant(agentModelInfo) }
         }
         if (!primary) return
         const small = yield* model.small(primary.ref.providerID)
@@ -152,20 +170,82 @@ const layer = Layer.effect(
       })
       const preferred =
         candidate &&
-        (yield* resolveModel(
-          {
-            ...session,
-            model: Model.Ref.make({
-              providerID: candidate.info.providerID,
-              id: candidate.info.id,
-              ...(candidate.variant ? { variant: candidate.variant } : {}),
-            }),
-          },
-          { kind: "title", agent: agent.id },
-        ).pipe(Effect.orElseSucceed(() => undefined)))
-      const selected = preferred ?? primary
+        (yield* resolveRef(
+          Model.Ref.make({
+            providerID: candidate.info.providerID,
+            id: candidate.info.id,
+            ...(candidate.variant ? { variant: candidate.variant } : {}),
+          }),
+        ))
+      const isSuggest = agentID === Agent.ID.make("suggest")
+      const seedRef = preferred?.ref ?? agentModelRef ?? primary?.ref
+      const sameRef = (a: Model.Ref, b: Model.Ref) =>
+        a.providerID === b.providerID && a.id === b.id && a.variant === b.variant
+      const collectFallbacks = Effect.fnUntraced(function* (exclude: Model.Ref | undefined, floor: Model.Ref | undefined) {
+        const list: SessionRunnerModel.Resolved[] = []
+        const push = (resolved: SessionRunnerModel.Resolved | undefined) => {
+          if (!resolved) return
+          if (exclude && sameRef(resolved.ref, exclude)) return
+          if (list.some((item) => sameRef(item.ref, resolved.ref))) return
+          list.push(resolved)
+        }
+        if (floor && floor.providerID === "google-ai-plan") {
+          const antigravityID = Provider.ID.make("antigravity")
+          const info = yield* model.get(antigravityID, floor.id)
+          if (info) {
+            const targetVariant =
+              floor.variant && info.variants.some((item) => item.id === floor.variant)
+                ? floor.variant
+                : minimalVariant(info)
+            // Omitting the variant on Antigravity defaults to highest effort, so never drop a low variant.
+            if (!isLowVariant(floor.variant) || targetVariant !== undefined) {
+              push(
+                yield* resolveRef(
+                  Model.Ref.make({
+                    providerID: antigravityID,
+                    id: floor.id,
+                    ...(targetVariant ? { variant: targetVariant } : {}),
+                  }),
+                ),
+              )
+            }
+          }
+        }
+        if (primary) {
+          const small = yield* model.small(primary.ref.providerID)
+          if (small) {
+            const variant = minimalVariant(small)
+            const ref = Model.Ref.make({
+              providerID: small.providerID,
+              id: small.id,
+              ...(variant ? { variant } : {}),
+            })
+            if (!floor || isSafeFallback(floor, ref)) push(yield* resolveRef(ref))
+          }
+          const primaryInfo = yield* model.get(primary.ref.providerID, primary.ref.id)
+          const lowered = primaryInfo && lowerVariant(primaryInfo, primary.ref.variant)
+          if (lowered) {
+            const ref = Model.Ref.make({
+              providerID: primary.ref.providerID,
+              id: primary.ref.id,
+              variant: lowered,
+            })
+            if (!floor || isSafeFallback(floor, ref)) push(yield* resolveRef(ref))
+          }
+          if (!isSuggest || !floor || isSafeFallback(floor, primary.ref)) {
+            push(primary)
+          }
+        }
+        return list
+      })
+      if (preferred) {
+        const fallbacks = yield* collectFallbacks(preferred.ref, seedRef)
+        return { agent, primary, selected: preferred, fallbacks, fallbackUsed: false }
+      }
+      const fallbackCandidates = yield* collectFallbacks(undefined, seedRef)
+      const [selected, ...fallbacks] = fallbackCandidates
       if (!selected) return
-      return { agent, primary, selected }
+      return { agent, primary, selected, fallbacks, fallbackUsed: Boolean(agent.model) }
     })
 
     const select = Effect.fn("SessionContext.select")(function* (sessionID: SessionSchema.ID) {
@@ -272,6 +352,25 @@ const layer = Layer.effect(
 
 /** Variant IDs that minimize reasoning output, in preference order. */
 const MINIMAL_REASONING_VARIANTS = ["none", "minimal", "low"].map((id) => Model.VariantID.make(id))
+const LOW_VARIANT_IDS = new Set(["none", "minimal", "low"])
+const HIGH_VARIANT_IDS = new Set(["high", "xhigh", "max"])
+
+export const isLowVariant = (variant: Model.VariantID | string | undefined): boolean =>
+  variant !== undefined && LOW_VARIANT_IDS.has(String(variant).toLowerCase())
+
+export const isHeavyModelRef = (ref: Model.Ref): boolean => {
+  if (ref.id.toLowerCase().includes("claude-opus")) return true
+  return ref.variant !== undefined && HIGH_VARIANT_IDS.has(String(ref.variant).toLowerCase())
+}
+
+/**
+ * Prevents a low-cost auxiliary request (such as `#low` suggestions) from escalating to a
+ * `#high`/`#xhigh`/`#max` or `claude-opus` primary model when its preferred model fails.
+ */
+export const isSafeFallback = (selected: Model.Ref, candidate: Model.Ref): boolean => {
+  if (isLowVariant(selected.variant) && isHeavyModelRef(candidate)) return false
+  return true
+}
 
 const minimalVariant = (info: Model.Info) =>
   MINIMAL_REASONING_VARIANTS.find((id) => info.variants.some((item) => item.id === id))

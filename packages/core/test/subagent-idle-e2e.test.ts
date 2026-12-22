@@ -403,7 +403,7 @@ describe("Code Mode session jobs", () => {
   e2e.effect("a slow script returns a receipt, then wakes its session with the result", () =>
     Effect.gen(function* () {
       const s = yield* launch(true)
-      yield* TestClock.adjust("2 minutes")
+      yield* TestClock.adjust("45 seconds")
       yield* s.idle
       const [job] = yield* s.h.jobs.pendingBackground
       expect(job).toMatchObject({ status: "running", recovery: { kind: "codemode", sessionID: s.h.parent.id } })
@@ -413,7 +413,7 @@ describe("Code Mode session jobs", () => {
           content: [
             {
               type: "text",
-              text: `Script ${job.id} is still running after 2 minutes and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.`,
+              text: `Script ${job.id} is still running after 45 seconds and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.`,
             },
           ],
         },

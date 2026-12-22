@@ -20,6 +20,7 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionContext } from "@opencode/core/session/context"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
@@ -250,6 +251,60 @@ describe("SessionSuggest.ledgerFile", () => {
   })
 })
 
+describe("SessionSuggest.shouldSkip", () => {
+  const base = { id: Session.ID.make("ses_interactive_1"), title: "Normal chat" }
+
+  test("skips missing, subagent, archived, bk-* eval, and automated session prefixes", () => {
+    expect(SessionSuggest.shouldSkip(undefined)).toBe(true)
+    expect(SessionSuggest.shouldSkip({ ...base, parentID: Session.ID.make("ses_parent") })).toBe(true)
+    expect(SessionSuggest.shouldSkip({ ...base, time: { archived: new Date().toISOString() } })).toBe(true)
+    expect(SessionSuggest.shouldSkip({ ...base, time: { archived: 1_700_000_000_000 } })).toBe(true)
+    expect(SessionSuggest.shouldSkip({ ...base, title: "bk-eval-123" })).toBe(true)
+    for (const prefix of [
+      "ses_factory_",
+      "ses_alert_",
+      "ses_cut_",
+      "ses_digest_",
+      "ses_dell_nudge",
+      "ses_shepherd_",
+    ]) {
+      expect(SessionSuggest.shouldSkip({ ...base, id: Session.ID.make(`${prefix}abc`) })).toBe(true)
+    }
+  })
+
+  test("allows normal interactive root sessions", () => {
+    expect(SessionSuggest.shouldSkip(base)).toBe(false)
+    expect(SessionSuggest.shouldSkip({ ...base, title: undefined, time: { archived: undefined } })).toBe(false)
+    expect(SessionSuggest.shouldSkip({ ...base, id: Session.ID.make("ses_normal_factory") })).toBe(false)
+  })
+})
+
+describe("SessionContext fallback safety helpers", () => {
+  const ref = (providerID: string, id: string, variant?: string) =>
+    Model.Ref.make({
+      providerID: Provider.ID.make(providerID),
+      id: Model.ID.make(id),
+      ...(variant ? { variant: Model.VariantID.make(variant) } : {}),
+    })
+
+  test("blocks escalating low-cost variants to high/xhigh/max or claude-opus", () => {
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "gemini-4-neon", "high"))).toBe(false)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "gemini-4-neon", "xhigh"))).toBe(false)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "gemini-4-neon", "max"))).toBe(false)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "claude-opus-5-5", "high"))).toBe(false)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "claude-opus-5-5"))).toBe(false)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "minimal"), ref("antigravity", "gemini-4-neon", "high"))).toBe(false)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "none"), ref("antigravity", "claude-opus-5-5"))).toBe(false)
+  })
+
+  test("allows same/lower/medium non-opus fallbacks and non-low selections", () => {
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "gemini-4-neon", "low"))).toBe(true)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "gemini-helium", "low"))).toBe(true)
+    expect(SessionContext.isSafeFallback(ref("google-ai-plan", "gemini-4-neon", "low"), ref("antigravity", "gemini-4-neon", "medium"))).toBe(true)
+    expect(SessionContext.isSafeFallback(ref("test", "suggest-model"), ref("test", "other-model", "high"))).toBe(true)
+  })
+})
+
 let requests: LLMRequest[] = []
 let suggestionsOff = false
 const suggestionsOffDocument = new Document({
@@ -328,7 +383,10 @@ beforeEach(() => {
   reply = text("Did a set of face pulls, 12 reps\nOnly got 10 on the last set\nCan I swap them for band pull-aparts?")
 })
 
-const setup = (id: string, options?: { readonly parentID?: Session.ID }) =>
+const setup = (
+  id: string,
+  options?: { readonly parentID?: Session.ID; readonly title?: string; readonly timeArchived?: number },
+) =>
   Effect.gen(function* () {
     const agents = yield* Agent.Service
     yield* agents.transform((editor) => {
@@ -354,6 +412,8 @@ const setup = (id: string, options?: { readonly parentID?: Session.ID }) =>
         slug: id,
         directory: "/project",
         parent_id: options?.parentID,
+        title: options?.title,
+        time_archived: options?.timeArchived,
         version: "test",
       })
       .run()
@@ -439,6 +499,25 @@ it.effect("skips subagent sessions", () =>
     yield* suggest.generate(child.sessionID)
     expect(requests).toHaveLength(0)
     expect(yield* (yield* SessionSuggest.Cache).get(child.sessionID)).toEqual({ suggestions: [] })
+  }),
+)
+
+it.effect("skips archived, bk-* eval, and automated/factory/cron sessions", () =>
+  Effect.gen(function* () {
+    const suggest = yield* SessionSuggest.Service
+    const archived = yield* setup("ses_suggest_archived", { timeArchived: Date.now() })
+    const bk = yield* setup("ses_suggest_bk", { title: "bk-judge-42" })
+    const factory = yield* setup("ses_factory_123")
+    const alert = yield* setup("ses_alert_cpu")
+    const cut = yield* setup("ses_cut_9")
+    const digest = yield* setup("ses_digest_20261222")
+    const nudge = yield* setup("ses_dell_nudges")
+    const shepherd = yield* setup("ses_shepherd_1")
+    for (const s of [archived, bk, factory, alert, cut, digest, nudge, shepherd]) {
+      yield* suggest.generate(s.sessionID)
+      expect(yield* (yield* SessionSuggest.Cache).get(s.sessionID)).toEqual({ suggestions: [] })
+    }
+    expect(requests).toHaveLength(0)
   }),
 )
 
@@ -655,4 +734,256 @@ describe("suggestions ledger", () => {
       expect(fs.existsSync(ledger)).toBe(false)
     }),
   )
+})
+
+describe("SessionSuggest fallback routing", () => {
+  const saved = process.env.OPENCODE_SUGGESTIONS_LEDGER
+  let ledger = ""
+  const makeResolved = (providerID: string, id: string, variant?: string) =>
+    SessionRunnerModel.resolved(
+      LanguageModel.make({
+        id,
+        provider: providerID,
+        api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+      }),
+      {
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        cost: [],
+        limit: { context: 200_000, output: 32_000 },
+        ...(variant ? { variant: Model.VariantID.make(variant) } : {}),
+      },
+    )
+  const makeInfo = (providerID: string, id: string, variants: readonly string[]) => ({
+    ...Model.Info.default(Provider.ID.make(providerID), Model.ID.make(id)),
+    variants: variants.map((v) => ({ id: Model.VariantID.make(v), settings: {} })),
+  })
+
+  const buildFallbackHarness = (opts: {
+    readonly catalog: readonly Model.Info[]
+    readonly small?: (providerID: Provider.ID) => Model.Info | undefined
+    readonly failProviders?: ReadonlySet<string>
+    readonly failModels?: ReadonlySet<string>
+    readonly agentModel?: Model.Ref
+    readonly sessionModel: Model.Ref
+    readonly onCall?: (key: string) => void
+  }) => {
+    const aiLayer = TestAI.layer({
+      stream: (request: LLMRequest) => {
+        const key = `${request.model.provider}/${request.model.id}`
+        opts.onCall?.(key)
+        if (opts.failProviders?.has(request.model.provider) || opts.failModels?.has(key)) {
+          return Stream.fail(new AIError({ reason: new InvalidRequestError({ message: "quota exceeded" }) }))
+        }
+        return text("Run the tests\nCheck the diff\nLand it")()
+      },
+      generate: () => Effect.die("unused"),
+    })
+    const modelLayer = Layer.mock(Model.Service)({
+      available: () => Effect.succeed(opts.catalog),
+      get: (providerID, id) =>
+        Effect.succeed(opts.catalog.find((m) => m.providerID === providerID && m.id === id)),
+      small: (providerID) => Effect.succeed(opts.small?.(providerID)),
+    })
+    const runnerModels = Layer.mock(SessionRunnerModel.Service)({
+      resolve: (session) => {
+        const ref = session.model ?? opts.sessionModel
+        if (opts.failProviders?.has(`${ref.providerID}:resolve`)) {
+          return Effect.fail(
+            new SessionRunnerModel.ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id }),
+          )
+        }
+        return Effect.succeed(makeResolved(ref.providerID, ref.id, ref.variant))
+      },
+    })
+    return AppNodeBuilder.build(
+      LayerNode.group([
+        Database.node,
+        Bus.node,
+        SessionProjector.node,
+        Agent.node,
+        PluginHooks.node,
+        SessionSuggest.cacheNode,
+        SessionSuggest.node,
+      ]),
+      [
+        aiClient.replace(aiLayer),
+        Model.node.replace(modelLayer),
+        SessionRunnerModel.node.replace(runnerModels),
+        Config.node.replace(Layer.mock(Config.Service, { entries: () => Effect.succeed([]) })),
+        Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+        PluginSupervisor.node.replace(Layer.empty),
+      ],
+    )
+  }
+
+  const runScenario = (
+    id: string,
+    opts: Parameters<typeof buildFallbackHarness>[0],
+  ) =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agents = yield* Agent.Service
+          yield* agents.transform((editor) => {
+            editor.update(Agent.ID.make("suggest"), (agent) => {
+              agent.mode = "primary"
+              agent.hidden = true
+              agent.system = "You predict replies."
+              if (opts.agentModel) agent.model = opts.agentModel
+            })
+          })
+          const { db } = yield* Database.Service
+          yield* db
+            .insert(ProjectTable)
+            .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+            .onConflictDoNothing()
+            .run()
+            .pipe(Effect.orDie)
+          const sessionID = Session.ID.make(id)
+          yield* db
+            .insert(SessionTable)
+            .values({
+              id: sessionID,
+              project_id: Project.ID.global,
+              slug: id,
+              directory: "/project",
+              model: {
+                providerID: opts.sessionModel.providerID,
+                id: opts.sessionModel.id,
+                ...(opts.sessionModel.variant ? { variant: opts.sessionModel.variant } : {}),
+              },
+              version: "test",
+            })
+            .run()
+            .pipe(Effect.orDie)
+          const bus = yield* Bus.Service
+          const inboxID = SessionMessage.ID.create()
+          yield* bus.publish(SessionEvent.InboxEnqueued, {
+            sessionID,
+            inboxID,
+            item: { type: "user", payload: { text: "Status?" }, delivery: "steer" },
+          })
+          yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID })
+          const assistantMessageID = SessionMessage.ID.create()
+          yield* bus.publish(SessionEvent.Step.Started, {
+            sessionID,
+            assistantMessageID,
+            agent: Agent.ID.make("build"),
+            model: opts.sessionModel,
+            started: 0,
+          })
+          yield* bus.publish(SessionEvent.Text.Started, { sessionID, assistantMessageID, ordinal: 0 })
+          yield* bus.publish(SessionEvent.Text.Ended, {
+            sessionID,
+            assistantMessageID,
+            ordinal: 0,
+            text: "All tests pass.",
+          })
+          yield* (yield* SessionSuggest.Service).generate(sessionID)
+          return yield* (yield* SessionSuggest.Cache).get(sessionID)
+        }).pipe(Effect.provide(buildFallbackHarness(opts))),
+      ),
+    )
+
+  beforeEach(() => {
+    ledger = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "suggest-fb-")), "suggestions.jsonl")
+    process.env.OPENCODE_SUGGESTIONS_LEDGER = ledger
+  })
+  afterEach(() => {
+    if (saved === undefined) delete process.env.OPENCODE_SUGGESTIONS_LEDGER
+    else process.env.OPENCODE_SUGGESTIONS_LEDGER = saved
+  })
+  const rows = () =>
+    fs.existsSync(ledger)
+      ? fs
+          .readFileSync(ledger, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+      : []
+
+  test("falls back from google-ai-plan#low to antigravity#low before primary#high", async () => {
+    const calls: string[] = []
+    const cached = await runScenario("ses_fb_ultra_to_ag", {
+      catalog: [
+        makeInfo("google-ai-plan", "gemini-4-neon", ["low", "medium", "high"]),
+        makeInfo("antigravity", "gemini-4-neon", ["low", "medium", "high"]),
+      ],
+      failProviders: new Set(["google-ai-plan"]),
+      agentModel: Model.Ref.make({
+        providerID: Provider.ID.make("google-ai-plan"),
+        id: Model.ID.make("gemini-4-neon"),
+        variant: Model.VariantID.make("low"),
+      }),
+      sessionModel: Model.Ref.make({
+        providerID: Provider.ID.make("antigravity"),
+        id: Model.ID.make("gemini-4-neon"),
+        variant: Model.VariantID.make("high"),
+      }),
+      onCall: (key) => calls.push(key),
+    })
+    expect(calls).toEqual(["google-ai-plan/gemini-4-neon", "antigravity/gemini-4-neon"])
+    expect(cached.suggestions).toEqual(["Run the tests", "Check the diff", "Land it"])
+    expect(rows()).toHaveLength(1)
+    expect(rows()[0]).toMatchObject({
+      event: "offered",
+      model: "antigravity/gemini-4-neon#low",
+      fallback_used: true,
+    })
+  })
+
+  test("never escalates #low suggestions to claude-opus#high when no safe fallback exists", async () => {
+    const calls: string[] = []
+    const cached = await runScenario("ses_fb_no_opus", {
+      catalog: [
+        makeInfo("google-ai-plan", "gemini-4-neon", ["low", "medium", "high"]),
+        makeInfo("antigravity", "claude-opus-5-5", ["high"]),
+      ],
+      failProviders: new Set(["google-ai-plan"]),
+      agentModel: Model.Ref.make({
+        providerID: Provider.ID.make("google-ai-plan"),
+        id: Model.ID.make("gemini-4-neon"),
+        variant: Model.VariantID.make("low"),
+      }),
+      sessionModel: Model.Ref.make({
+        providerID: Provider.ID.make("antigravity"),
+        id: Model.ID.make("claude-opus-5-5"),
+        variant: Model.VariantID.make("high"),
+      }),
+      onCall: (key) => calls.push(key),
+    })
+    expect(calls).toEqual(["google-ai-plan/gemini-4-neon"])
+    expect(cached.suggestions).toEqual([])
+    expect(rows()).toEqual([])
+  })
+
+  test("uses antigravity#low when google-ai-plan#low fails at resolution time and marks fallback_used", async () => {
+    const calls: string[] = []
+    const cached = await runScenario("ses_fb_resolve_time", {
+      catalog: [
+        makeInfo("google-ai-plan", "gemini-4-neon", ["low", "medium", "high"]),
+        makeInfo("antigravity", "gemini-4-neon", ["low", "medium", "high"]),
+      ],
+      failProviders: new Set(["google-ai-plan:resolve"]),
+      agentModel: Model.Ref.make({
+        providerID: Provider.ID.make("google-ai-plan"),
+        id: Model.ID.make("gemini-4-neon"),
+        variant: Model.VariantID.make("low"),
+      }),
+      sessionModel: Model.Ref.make({
+        providerID: Provider.ID.make("antigravity"),
+        id: Model.ID.make("gemini-4-neon"),
+        variant: Model.VariantID.make("high"),
+      }),
+      onCall: (key) => calls.push(key),
+    })
+    expect(calls).toEqual(["antigravity/gemini-4-neon"])
+    expect(cached.suggestions).toEqual(["Run the tests", "Check the diff", "Land it"])
+    expect(rows()[0]).toMatchObject({
+      event: "offered",
+      model: "antigravity/gemini-4-neon#low",
+      fallback_used: true,
+    })
+  })
 })

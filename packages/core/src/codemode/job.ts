@@ -33,7 +33,7 @@ export const backgrounded = (id: string) => `Script ${id} is still running; its 
  */
 export const noticeID = (runID: string) => SessionMessage.ID.make(`msg_${runID.replace(/^cmr?_/, "")}`)
 
-const BLOCK_TIMEOUT = "2 minutes"
+const BLOCK_TIMEOUT = "45 seconds"
 
 // How long a call waited before its script moved to the background, as its receipt says it.
 const waited = (timeout: number | undefined) =>
