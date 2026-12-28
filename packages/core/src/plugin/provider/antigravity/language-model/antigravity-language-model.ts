@@ -124,6 +124,7 @@ export class Model implements LanguageModelV3 {
                 options.prompt,
                 (seen ?? []).map((hash) => ({ hash })),
               ).map((group) => group.hash),
+            canContinue: (seen: readonly string[]) => canContinue(options.prompt, seen),
             inline: (seen?: readonly string[]) => readInline(options.prompt, seen ?? []),
           }
         : {}),
@@ -134,6 +135,8 @@ export class Model implements LanguageModelV3 {
                 options.prompt,
                 (seen ?? []).map((hash) => ({ hash })),
               ).map((group) => group.hash),
+            canContinue: (seen: readonly string[]) => canContinue(options.prompt, seen),
+            continue: (seen: readonly string[]) => readContinuation(options.prompt, seen),
             // A compaction's summary is a user message right before the latest one, so count messages, not groups.
             ...(hasPrior(options.prompt) ? { seed: () => readRequest(options.prompt, { instructions: false }) } : {}),
           }
@@ -249,22 +252,136 @@ export function readInline(prompt: LanguageModelV3Prompt, seen: readonly string[
   return [{ kind: "text", text: lead }, ...parts]
 }
 
+/**
+ * Whether a CLI conversation that has seen `seen` holds every turn prior to the pending user input.
+ *
+ * Between `seen` and the trailing user group, the CLI can only have added its own assistant/tool
+ * steps; an intermediate user group means a turn ran elsewhere and the conversation must reseed.
+ */
+export function canContinue(prompt: LanguageModelV3Prompt, seen: readonly string[]): boolean {
+  const groups = Fingerprint.groups(
+    prompt,
+    seen.map((hash) => ({ hash })),
+  )
+  if (seen.length > groups.length) return false
+  if (!seen.every((hash, index) => groups[index]?.hash === hash)) return false
+  return groups.slice(seen.length, -1).every((group) => group.role !== "user")
+}
+
+/**
+ * The prompt parts for a continued primary turn, given the fingerprints of what the CLI
+ * conversation has already seen.
+ *
+ * Sends every user message added after the last assistant/tool reply (and not already sent in an
+ * earlier empty-reply turn) in chronological order, so multiple `<background-result>` notifications
+ * or a queued user message alongside a background result are never dropped.
+ */
+export function readContinuation(prompt: LanguageModelV3Prompt, seen: readonly string[]): AntigravityACP.PromptPart[] {
+  const unseen = Fingerprint.groups(
+    prompt,
+    seen.map((hash) => ({ hash })),
+  )[seen.length]
+  const replied = prompt.findLastIndex((message) => message.role !== "user" && message.role !== "system") + 1
+  const pending = prompt
+    .slice(Math.max(replied, unseen?.start ?? prompt.length))
+    .filter(
+      (message): message is Extract<LanguageModelV3Prompt[number], { role: "user" }> =>
+        message.role === "user" && !Fingerprint.isToolMedia(message),
+    )
+  if (pending.length === 0) return [{ kind: "text", text: "[continue]" }]
+  return mergePendingMessages(pending)
+}
+
 /** Whether any message other than the system prompt comes before the latest user message. */
 function hasPrior(prompt: LanguageModelV3Prompt) {
   const last = prompt.findLastIndex((message) => message.role === "user")
   return prompt.slice(0, Math.max(last, 0)).some((message) => message.role !== "system")
 }
 
+function userParts(message: Extract<LanguageModelV3Prompt[number], { role: "user" }>): AntigravityACP.PromptPart[] {
+  return message.content.flatMap((part): AntigravityACP.PromptPart[] => {
+    if (part.type === "text") return part.text.length > 0 ? [{ kind: "text", text: part.text }] : []
+    if (part.type === "file" && part.mediaType.startsWith("image/")) return [imagePart(part.data, part.mediaType)]
+    return []
+  })
+}
+
+function mergePendingMessages(
+  messages: ReadonlyArray<Extract<LanguageModelV3Prompt[number], { role: "user" }>>,
+): AntigravityACP.PromptPart[] {
+  const groups = messages.map((message) => userParts(message)).filter((parts) => parts.length > 0)
+  if (groups.length === 0) return [{ kind: "text", text: "[continue]" }]
+  const separatorBytes = utf8Bytes("\n\n")
+  let boundaries = 0
+  for (let i = 0; i < groups.length - 1; i += 1) {
+    if (groups[i]!.at(-1)?.kind === "text" && groups[i + 1]![0]?.kind === "text") boundaries += 1
+  }
+  const slots: Array<{
+    readonly groupIndex: number
+    readonly partIndex: number
+    readonly text: string
+    readonly bytes: number
+    readonly background: boolean
+  }> = []
+  groups.forEach((parts, groupIndex) => {
+    parts.forEach((part, partIndex) => {
+      if (part.kind !== "text") return
+      slots.push({
+        groupIndex,
+        partIndex,
+        text: part.text,
+        bytes: utf8Bytes(part.text),
+        background: part.text.trimStart().startsWith("<background-result "),
+      })
+    })
+  })
+  const totalBytes = slots.reduce((sum, slot) => sum + slot.bytes, 0) + boundaries * separatorBytes
+  if (groups.length === 1 && totalBytes <= MAX_REQUEST_BYTES) return groups[0]!
+  if (totalBytes > MAX_REQUEST_BYTES) {
+    const budget = Math.max(0, MAX_REQUEST_BYTES - boundaries * separatorBytes)
+    const userSlots = slots.filter((slot) => !slot.background)
+    const bgSlots = slots.filter((slot) => slot.background)
+    const userBytes = userSlots.reduce((sum, slot) => sum + slot.bytes, 0)
+    const targets =
+      bgSlots.length > 0 && userSlots.length > 0 && userBytes <= Math.floor(budget / 2)
+        ? { list: bgSlots, room: budget - userBytes }
+        : { list: slots, room: budget }
+    const ordered = [...targets.list].sort((a, b) => a.bytes - b.bytes)
+    let left = targets.room
+    for (let i = 0; i < ordered.length; i += 1) {
+      const slot = ordered[i]!
+      const share = Math.floor(left / (ordered.length - i))
+      if (slot.bytes <= share) {
+        left -= slot.bytes
+        continue
+      }
+      const trimmed = trimEntry(slot.text, share)
+      groups[slot.groupIndex]![slot.partIndex] = { kind: "text", text: trimmed }
+      left -= utf8Bytes(trimmed)
+    }
+  }
+  const combined: AntigravityACP.PromptPart[] = []
+  for (const parts of groups) {
+    const nonEmpty = parts.filter((part) => part.kind !== "text" || part.text.length > 0)
+    if (nonEmpty.length === 0) continue
+    const last = combined.at(-1)
+    const first = nonEmpty[0]!
+    if (last?.kind === "text" && first.kind === "text") {
+      combined[combined.length - 1] = { kind: "text", text: `${last.text}\n\n${first.text}` }
+      combined.push(...nonEmpty.slice(1))
+    } else {
+      combined.push(...nonEmpty)
+    }
+  }
+  return combined.length > 0 ? combined : [{ kind: "text", text: "[continue]" }]
+}
+
 function readLatest(prompt: LanguageModelV3Prompt): AntigravityACP.PromptPart[] {
   for (let index = prompt.length - 1; index >= 0; index -= 1) {
     const message = prompt[index]
     if (message.role !== "user") continue
-    const parts = message.content.flatMap((part): AntigravityACP.PromptPart[] => {
-      if (part.type === "text") return part.text.length > 0 ? [{ kind: "text", text: part.text }] : []
-      if (part.type === "file" && part.mediaType.startsWith("image/")) return [imagePart(part.data, part.mediaType)]
-      return []
-    })
-    if (parts.length > 0) return parts
+    const parts = userParts(message)
+    if (parts.length > 0) return mergePendingMessages([message])
   }
   return [{ kind: "text", text: "[continue]" }]
 }

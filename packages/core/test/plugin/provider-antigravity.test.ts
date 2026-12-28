@@ -2325,6 +2325,192 @@ process.stdin.on("data", (chunk) => {
       expect(afterUnregister.isError).toBe(true)
     }),
   )
+
+  it.effect(
+    "delivers all pending <background-result> and queued user messages on a continued primary turn without re-sending earlier ones",
+    () =>
+      Effect.promise(async () => {
+        const { session, clis } = sessions()
+        const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+          run: (request, onUpdate, abort) => session.run(request, onUpdate, abort),
+        })
+        const send = async (prompt: LanguageModelV3Prompt) => {
+          const result = await model.doStream({
+            headers: {
+              [AntigravityLanguageModel.SESSION_HEADER]: "ses_multi_bg",
+              [AntigravityLanguageModel.KIND_HEADER]: "primary",
+            },
+            prompt,
+          })
+          const reader = result.stream.getReader()
+          while (!(await reader.read()).done) {}
+        }
+        const sys = { role: "system" as const, content: "OpenCode instructions" }
+        const u1 = { role: "user" as const, content: [{ type: "text" as const, text: "Launch two explore agents" }] }
+        const a1 = { role: "assistant" as const, content: [{ type: "text" as const, text: "Launched A and B." }] }
+        const bgA = {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: '<background-result kind="subagent" sessionID="ses_child_a" state="completed" description="Audit A">\nResult A\n</background-result>',
+            },
+          ],
+        }
+        const bgB = {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: '<background-result kind="subagent" sessionID="ses_child_b" state="completed" description="Audit B">\nResult B\n</background-result>',
+            },
+          ],
+        }
+        const a2 = { role: "assistant" as const, content: [{ type: "text" as const, text: "Got both A and B." }] }
+        const queuedUser = {
+          role: "user" as const,
+          content: [{ type: "text" as const, text: "Also check the release log." }],
+        }
+        const bgC = {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: '<background-result kind="shell" id="sh_1" state="completed">\nRelease green\n</background-result>',
+            },
+          ],
+        }
+
+        // Turn 1: initial request.
+        await send([sys, u1])
+        // Turn 2: two subagents completed while Turn 1 was running; both must reach the CLI in arrival order.
+        await send([sys, u1, a1, bgA, bgB])
+        // Turn 3: a user follow-up and a background shell result arrive back-to-back; neither is dropped, and A/B are not re-sent.
+        await send([sys, u1, a1, bgA, bgB, a2, queuedUser, bgC])
+
+        expect(clis[0]!.calls).toEqual(["new cli1-s1", "prompt cli1-s1", "prompt cli1-s1", "prompt cli1-s1"])
+        expect(clis[0]!.sent).toEqual([
+          "Launch two explore agents",
+          `${bgA.content[0].text}\n\n${bgB.content[0].text}`,
+          `${queuedUser.content[0].text}\n\n${bgC.content[0].text}`,
+        ])
+      }),
+  )
+
+  it.effect("skips an already-seen user message after an empty reply while sending all new user messages", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions()
+      const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+        run: (request, onUpdate, abort) => session.run(request, onUpdate, abort),
+      })
+      const send = async (prompt: LanguageModelV3Prompt) => {
+        const result = await model.doStream({
+          headers: {
+            [AntigravityLanguageModel.SESSION_HEADER]: "ses_empty_reply",
+            [AntigravityLanguageModel.KIND_HEADER]: "primary",
+          },
+          prompt,
+        })
+        const reader = result.stream.getReader()
+        while (!(await reader.read()).done) {}
+      }
+      const u1 = { role: "user" as const, content: [{ type: "text" as const, text: "first" }] }
+      const a1 = { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] }
+      const emptyTurn = { role: "user" as const, content: [{ type: "text" as const, text: "no visible reply" }] }
+      const u3 = { role: "user" as const, content: [{ type: "text" as const, text: "follow up one" }] }
+      const u4 = { role: "user" as const, content: [{ type: "text" as const, text: "follow up two" }] }
+
+      await send([u1])
+      await send([u1, a1, emptyTurn])
+      await send([u1, a1, emptyTurn, u3, u4])
+
+      expect(clis[0]!.sent).toEqual(["first", "no visible reply", "follow up one\n\nfollow up two"])
+    }),
+  )
+
+  it.effect("reseeds a fresh CLI conversation when an intermediate turn ran outside Antigravity", () =>
+    Effect.promise(async () => {
+      const { session, clis } = sessions()
+      const model = new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+        run: (request, onUpdate, abort) => session.run(request, onUpdate, abort),
+      })
+      const send = async (prompt: LanguageModelV3Prompt) => {
+        const result = await model.doStream({
+          headers: {
+            [AntigravityLanguageModel.SESSION_HEADER]: "ses_hop",
+            [AntigravityLanguageModel.KIND_HEADER]: "primary",
+          },
+          prompt,
+        })
+        const reader = result.stream.getReader()
+        while (!(await reader.read()).done) {}
+      }
+      const u1 = { role: "user" as const, content: [{ type: "text" as const, text: "turn one on agy" }] }
+      const a1 = { role: "assistant" as const, content: [{ type: "text" as const, text: "reply one" }] }
+      const u2 = { role: "user" as const, content: [{ type: "text" as const, text: "turn two on other provider" }] }
+      const a2 = { role: "assistant" as const, content: [{ type: "text" as const, text: "reply two from other" }] }
+      const u3 = { role: "user" as const, content: [{ type: "text" as const, text: "turn three back on agy" }] }
+
+      await send([u1])
+      await send([u1, a1, u2, a2, u3])
+
+      expect(clis[0]!.calls).toEqual([
+        "new cli1-s1",
+        "prompt cli1-s1",
+        "close cli1-s1",
+        "new cli1-s2",
+        "prompt cli1-s2",
+      ])
+      expect(clis[0]!.sent[1]).toContain("[User]: turn two on other provider")
+      expect(clis[0]!.sent[1]).toContain("[Assistant]: reply two from other")
+      expect(clis[0]!.sent[1]?.endsWith("turn three back on agy")).toBe(true)
+    }),
+  )
+
+  it.effect(
+    "caps oversized multi-message continuations within MAX_REQUEST_BYTES while keeping user text and XML tags",
+    () =>
+      Effect.sync(() => {
+        const encoder = new TextEncoder()
+        const u1 = { role: "user" as const, content: [{ type: "text" as const, text: "start" }] }
+        const a1 = { role: "assistant" as const, content: [{ type: "text" as const, text: "running" }] }
+        const userNote = {
+          role: "user" as const,
+          content: [{ type: "text" as const, text: "USER_FOLLOWUP_KEEP_WHOLE" }],
+        }
+        const hugeA = {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: `<background-result kind="subagent" sessionID="ses_a" state="completed">\nHEAD_A_${"a".repeat(120_000)}_TAIL_A\n</background-result>`,
+            },
+          ],
+        }
+        const hugeB = {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: `<background-result kind="subagent" sessionID="ses_b" state="completed">\nHEAD_B_${"b".repeat(120_000)}_TAIL_B\n</background-result>`,
+            },
+          ],
+        }
+        const seen = Fingerprint.groups([u1]).map((group) => group.hash)
+        const parts = AntigravityLanguageModel.readContinuation([u1, a1, userNote, hugeA, hugeB], seen)
+        expect(parts).toHaveLength(1)
+        const only = parts[0]!
+        if (only.kind !== "text") throw new Error("expected text")
+        expect(encoder.encode(only.text).byteLength).toBeLessThanOrEqual(AntigravityLanguageModel.MAX_REQUEST_BYTES)
+        expect(only.text).toContain("USER_FOLLOWUP_KEEP_WHOLE")
+        expect(only.text).toContain('<background-result kind="subagent" sessionID="ses_a" state="completed">')
+        expect(only.text).toContain("HEAD_A_")
+        expect(only.text).toContain("_TAIL_A\n</background-result>")
+        expect(only.text).toContain('<background-result kind="subagent" sessionID="ses_b" state="completed">')
+        expect(only.text).toContain("HEAD_B_")
+        expect(only.text).toContain("_TAIL_B\n</background-result>")
+      }),
+  )
 })
 
 const appendTools: AntigravityACP.OpenCodeTool[] = [

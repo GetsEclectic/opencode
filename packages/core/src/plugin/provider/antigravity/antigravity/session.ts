@@ -50,6 +50,17 @@ export interface Request {
    */
   readonly history?: (seen?: readonly string[]) => readonly string[]
   /**
+   * Whether a conversation that saw `seen` holds every turn before the pending user input. False
+   * when an intermediate turn ran outside this CLI conversation.
+   */
+  readonly canContinue?: (seen: readonly string[]) => boolean
+  /**
+   * For a primary turn in a conversation that holds the history (`seen`): all user messages added
+   * since `seen`, in order, so multiple `<background-result>` notifications or queued user messages
+   * arriving before the next turn are all delivered.
+   */
+  readonly continue?: (seen: readonly string[]) => readonly AntigravityACP.PromptPart[]
+  /**
    * The whole history and the latest message, for a conversation that has not seen the history.
    * Unset when nothing comes before the latest message.
    */
@@ -328,6 +339,7 @@ export const make = (options: Options): Interface => {
             const seen = chat.seen
             const fingerprint = history(seen)
             if (!seen.every((hash, index) => fingerprint[index] === hash)) return undefined
+            if (request.canContinue && !request.canContinue(seen)) return undefined
             // Nobody approves a summary's tools, and the conversation is not continued after it.
             owners.delete(chat.sessionId)
             chat.seen = fingerprint
@@ -363,17 +375,23 @@ export const make = (options: Options): Interface => {
           let prompt = request.prompt
           const toolsChanged = chat.seen !== undefined && chat.toolSignature !== signature
           if (request.history) {
-            const history = request.history(chat.seen)
+            const previousSeen = chat.seen
+            const history = request.history(previousSeen)
             const holds =
               !toolsChanged &&
-              chat.seen !== undefined &&
+              previousSeen !== undefined &&
               !chat.spent &&
-              chat.seen.every((hash, index) => history[index] === hash)
-            if (chat.seen !== undefined && !holds) {
+              previousSeen.every((hash, index) => history[index] === hash) &&
+              (request.canContinue ? request.canContinue(previousSeen) : true)
+            if (previousSeen !== undefined && !holds) {
               await drop(sessionID)
               chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
             }
-            if (!holds && request.seed) prompt = request.seed()
+            if (holds && previousSeen !== undefined && request.continue) {
+              prompt = request.continue(previousSeen)
+            } else if (!holds && request.seed) {
+              prompt = request.seed()
+            }
             chat.seen = request.history(chat.seen)
           } else if (toolsChanged) {
             await drop(sessionID)
