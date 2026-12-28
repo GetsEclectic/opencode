@@ -2511,6 +2511,101 @@ process.stdin.on("data", (chunk) => {
         expect(only.text).toContain("_TAIL_B\n</background-result>")
       }),
   )
+
+  it.effect(
+    "preserves pending user and background-result messages when a turn fails in setModel or prompt and retries",
+    () =>
+      Effect.promise(async () => {
+        let failSetModel = false
+        let failPrompt = false
+        const clis: FakeCLI[] = []
+        const session = AntigravitySession.make({
+          directory: "/repo",
+          connect: async (acp) => {
+            const base = fakeCLI(clis.length + 1, acp.permission)
+            const wrapped: FakeCLI = {
+              ...base,
+              connection: {
+                ...base.connection,
+                setModel: async (sessionId, modelId) => {
+                  if (failSetModel) {
+                    failSetModel = false
+                    throw new Error("transient setModel error")
+                  }
+                  return base.connection.setModel(sessionId, modelId)
+                },
+                prompt: async (sessionId, prompt, onUpdate, abort) => {
+                  if (failPrompt) {
+                    failPrompt = false
+                    throw new Error("transient prompt rejection")
+                  }
+                  return base.connection.prompt(sessionId, prompt, onUpdate, abort)
+                },
+              },
+            }
+            clis.push(wrapped)
+            return wrapped.connection
+          },
+        })
+        const makeModel = (effort?: string) =>
+          new AntigravityLanguageModel.Model("gemini-3.8-flash", {
+            run: (request, onUpdate, abort) =>
+              session.run({ ...request, ...(effort ? { effort } : {}) }, onUpdate, abort),
+          })
+        const drain = async (model: AntigravityLanguageModel.Model, prompt: LanguageModelV3Prompt) => {
+          const result = await model.doStream({
+            headers: {
+              [AntigravityLanguageModel.SESSION_HEADER]: "ses_retry",
+              [AntigravityLanguageModel.KIND_HEADER]: "primary",
+            },
+            prompt,
+          })
+          const reader = result.stream.getReader()
+          while (!(await reader.read()).done) {}
+        }
+
+        const u1 = { role: "user" as const, content: [{ type: "text" as const, text: "initial task" }] }
+        const a1 = { role: "assistant" as const, content: [{ type: "text" as const, text: "started" }] }
+        const bgA = {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: '<background-result kind="subagent" sessionID="ses_1">\nA\n</background-result>',
+            },
+          ],
+        }
+        const bgB = {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: '<background-result kind="subagent" sessionID="ses_2">\nB\n</background-result>',
+            },
+          ],
+        }
+
+        await drain(makeModel(), [u1])
+
+        // 1. Failure in setModel before connection.prompt: chat.seen has not advanced, so retry delivers both A and B.
+        failSetModel = true
+        await expect(drain(makeModel("low"), [u1, a1, bgA, bgB])).rejects.toThrow("transient setModel error")
+        await drain(makeModel("low"), [u1, a1, bgA, bgB])
+        expect(clis[0]!.sent).toEqual(["initial task", `${bgA.content[0].text}\n\n${bgB.content[0].text}`])
+
+        // 2. Failure in connection.prompt: drops ambiguous conversation and reseeds on retry so u3 is never lost.
+        const a2 = { role: "assistant" as const, content: [{ type: "text" as const, text: "handled A and B" }] }
+        const u3 = { role: "user" as const, content: [{ type: "text" as const, text: "important follow-up" }] }
+        failPrompt = true
+        await expect(drain(makeModel("low"), [u1, a1, bgA, bgB, a2, u3])).rejects.toThrow("transient prompt rejection")
+        await drain(makeModel("low"), [u1, a1, bgA, bgB, a2, u3])
+        expect(clis[0]!.calls).toContain("close cli1-s1")
+        expect(clis[0]!.calls).toContain("new cli1-s2")
+        expect(clis[0]!.sent.at(-1)).not.toBe("[continue]")
+        expect(clis[0]!.sent.at(-1)?.endsWith("important follow-up")).toBe(true)
+        expect(clis[0]!.sent.at(-1)).toContain("handled A and B")
+      }),
+  )
 })
 
 const appendTools: AntigravityACP.OpenCodeTool[] = [

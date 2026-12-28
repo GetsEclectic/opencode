@@ -308,13 +308,20 @@ export const make = (options: Options): Interface => {
     request: Request,
     onUpdate: (update: AntigravityACP.Update) => void,
     signal: AbortSignal,
+    onPromptFailure?: () => Promise<void>,
   ) => {
     const slug = slugOf(request)
     if (slug !== chat.slug) {
       await connection.setModel(chat.sessionId, slug)
       chat.slug = slug
     }
-    const result = await connection.prompt(chat.sessionId, request.prompt, onUpdate, signal)
+    let result: AntigravityACP.Turn
+    try {
+      result = await connection.prompt(chat.sessionId, request.prompt, onUpdate, signal)
+    } catch (error) {
+      await onPromptFailure?.()
+      throw error
+    }
     learnWindow(request.model, slug, result.contextWindow)
     return result
   }
@@ -342,9 +349,12 @@ export const make = (options: Options): Interface => {
             if (request.canContinue && !request.canContinue(seen)) return undefined
             // Nobody approves a summary's tools, and the conversation is not continued after it.
             owners.delete(chat.sessionId)
-            chat.seen = fingerprint
             chat.spent = true
-            return turn(connection, chat, { ...request, prompt: inline(seen) }, onUpdate, signal)
+            const completed = await turn(connection, chat, { ...request, prompt: inline(seen) }, onUpdate, signal, () =>
+              drop(sessionID),
+            )
+            chat.seen = fingerprint
+            return completed
           })
           queues.set(
             sessionID,
@@ -374,6 +384,7 @@ export const make = (options: Options): Interface => {
           let chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
           let prompt = request.prompt
           const toolsChanged = chat.seen !== undefined && chat.toolSignature !== signature
+          let nextSeen: readonly string[] | undefined
           if (request.history) {
             const previousSeen = chat.seen
             const history = request.history(previousSeen)
@@ -392,13 +403,17 @@ export const make = (options: Options): Interface => {
             } else if (!holds && request.seed) {
               prompt = request.seed()
             }
-            chat.seen = request.history(chat.seen)
+            nextSeen = request.history(chat.seen)
           } else if (toolsChanged) {
             await drop(sessionID)
             chat = await conversation(connection, sessionID, offered, request.systemPromptAppend)
           }
           owners.set(chat.sessionId, { sessionID, agent: request.agent })
-          return turn(connection, chat, { ...request, prompt }, onUpdate, signal)
+          const completed = await turn(connection, chat, { ...request, prompt }, onUpdate, signal, () =>
+            drop(sessionID),
+          )
+          if (nextSeen !== undefined) chat.seen = nextSeen
+          return completed
         })
         queues.set(
           sessionID,
