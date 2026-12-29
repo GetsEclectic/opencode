@@ -30,6 +30,8 @@ export type EnsureOptions = DiscoverOptions & {
   readonly command?: ReadonlyArray<string>
   /** Environment variables added to the inherited service process environment. */
   readonly env?: Readonly<Record<string, string>>
+  /** When true, do not terminate an unresponsive registered service after repeated timeouts. Defaults to `OPENCODE_SERVICE_NO_TERMINATE=1`. */
+  readonly noTerminate?: boolean
   /** Called once before spawning a new service process. */
   readonly onStart?: (reason: EnsureReason, previousVersion?: string) => void
 }

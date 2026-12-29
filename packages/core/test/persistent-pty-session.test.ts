@@ -197,6 +197,73 @@ describe("PersistentPty pipe processes", () => {
     }),
   )
 
+  it.live(
+    "wraps createPipe with systemd-run on linux when OPENCODE_PTY_CHILD_SLICE is set and leaves create unwrapped",
+    () =>
+      Effect.gen(function* () {
+        if (process.platform !== "linux") return
+        const daemon = yield* fakeDaemon()
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const prevSlice = process.env.OPENCODE_PTY_CHILD_SLICE
+            const prevMemoryMax = process.env.OPENCODE_PTY_CHILD_MEMORY_MAX
+            process.env.OPENCODE_PTY_CHILD_SLICE = "opencode-shells.slice"
+            process.env.OPENCODE_PTY_CHILD_MEMORY_MAX = "8G"
+            return { prevSlice, prevMemoryMax }
+          }),
+          () =>
+            Effect.gen(function* () {
+              const pty = yield* PersistentPty.Service
+              const directory = yield* tmpdirScoped()
+              const input = pipeInput(directory.path)
+              yield* pty.createPipe(input)
+              expect(daemon.requests.at(-1)).toEqual({
+                op: "create_pipe",
+                program: "systemd-run",
+                args: [
+                  "--user",
+                  "--scope",
+                  "--quiet",
+                  "--collect",
+                  "--slice",
+                  "opencode-shells.slice",
+                  "--property=OOMPolicy=continue",
+                  "--property=MemoryMax=8G",
+                  "--",
+                  input.program,
+                  ...input.args,
+                ],
+                cwd: input.cwd,
+                env: input.env,
+                group_id: "proj_test",
+                output_path: input.outputPath,
+                metadata: input.metadata,
+              })
+
+              yield* pty.create(Session.ID.make("ses_unwrapped_pty"), {
+                command: "/bin/sh",
+                args: ["-c", "echo hi"],
+                cwd: directory.path,
+                title: "test",
+                env: {},
+              })
+              expect(daemon.requests.at(-1)).toMatchObject({
+                op: "create_pty",
+                program: "/bin/sh",
+                args: ["-c", "echo hi"],
+              })
+            }).pipe(Effect.provide(layer(daemon))),
+          ({ prevSlice, prevMemoryMax }) =>
+            Effect.sync(() => {
+              if (prevSlice === undefined) delete process.env.OPENCODE_PTY_CHILD_SLICE
+              else process.env.OPENCODE_PTY_CHILD_SLICE = prevSlice
+              if (prevMemoryMax === undefined) delete process.env.OPENCODE_PTY_CHILD_MEMORY_MAX
+              else process.env.OPENCODE_PTY_CHILD_MEMORY_MAX = prevMemoryMax
+            }),
+        )
+      }),
+  )
+
   it.live("keeps pipe processes and terminals apart", () =>
     Effect.gen(function* () {
       const daemon = yield* fakeDaemon()

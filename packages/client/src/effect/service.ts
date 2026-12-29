@@ -48,6 +48,7 @@ export const incumbent = Effect.fn("service.incumbent")(function* (
 /** Ensure a healthy, compatible local service is running. */
 export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOptions = {}) {
   const timing = ensureTiming(options)
+  const noTerminate = options.noTerminate ?? process.env.OPENCODE_SERVICE_NO_TERMINATE === "1"
   const pool = contenderPool(timing)
   let timeouts: { readonly info: Info; readonly count: number } | undefined
   let announced = false
@@ -78,12 +79,18 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
         count: timeouts !== undefined && same(timeouts.info, info) ? timeouts.count + 1 : 1,
       }
       if (timeouts.count >= 3) {
-        yield* announce("missing")
-        yield* Effect.logWarning("Background service is unresponsive; recovery cannot preserve persistent terminals")
-        yield* Effect.tryPromise(() => PtyHandoff.clear(options.file ?? fallback()))
-        yield* terminate(info, options, timing)
-        pool.evict(info.pid)
-        pool.recruitNow()
+        if (noTerminate) {
+          yield* Effect.logWarning(
+            "Background service is unresponsive; skipping termination because OPENCODE_SERVICE_NO_TERMINATE is set",
+          )
+        } else {
+          yield* announce("missing")
+          yield* Effect.logWarning("Background service is unresponsive; recovery cannot preserve persistent terminals")
+          yield* Effect.tryPromise(() => PtyHandoff.clear(options.file ?? fallback()))
+          yield* terminate(info, options, timing)
+          pool.evict(info.pid)
+          pool.recruitNow()
+        }
         timeouts = undefined
       }
     } else timeouts = undefined
@@ -107,7 +114,7 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
 
     const failed = pool.reap()
     if (failed !== undefined) return yield* Effect.fail(failed)
-    if (pool.shouldRecruit(info !== undefined)) {
+    if (pool.shouldRecruit(info !== undefined) && !(noTerminate && registration.timedOut && info !== undefined)) {
       yield* announce("missing")
       pool.add(yield* spawnContender)
     }

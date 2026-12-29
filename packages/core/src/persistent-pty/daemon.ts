@@ -230,6 +230,44 @@ export function daemonSpawnArgs(
   return { command: executable, args: directArgs, scoped: false }
 }
 
+const SliceNamePattern = /^[a-zA-Z0-9_.:@-]+\.slice$/
+const MemoryMaxPattern = /^(?:infinity|\d+[KMGTP]?)$/i
+
+export function childSpawnArgs(
+  program: string,
+  args: readonly string[],
+  options: {
+    readonly platform?: NodeJS.Platform
+    readonly slice?: string
+    readonly memoryMax?: string
+  } = {},
+): { readonly program: string; readonly args: string[]; readonly scoped: boolean } {
+  const platform = options.platform ?? process.platform
+  const slice = (options.slice ?? process.env.OPENCODE_PTY_CHILD_SLICE)?.trim()
+  const memoryMax = (options.memoryMax ?? process.env.OPENCODE_PTY_CHILD_MEMORY_MAX)?.trim()
+  if (platform === "linux" && slice && SliceNamePattern.test(slice)) {
+    const validMemoryMax = memoryMax && MemoryMaxPattern.test(memoryMax) ? memoryMax : undefined
+    return {
+      program: "systemd-run",
+      args: [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice",
+        slice,
+        "--property=OOMPolicy=continue",
+        ...(validMemoryMax ? [`--property=MemoryMax=${validMemoryMax}`] : []),
+        "--",
+        program,
+        ...args,
+      ],
+      scoped: true,
+    }
+  }
+  return { program, args: [...args], scoped: false }
+}
+
 export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport")(function* (
   root: string,
   initialID: string,

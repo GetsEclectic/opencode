@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import net from "node:net"
 import path from "node:path"
 import { Effect, Fiber } from "effect"
-import { daemonSpawnArgs, makeDaemonTransport } from "../src/persistent-pty/daemon"
+import { childSpawnArgs, daemonSpawnArgs, makeDaemonTransport } from "../src/persistent-pty/daemon"
 import { frame, listen, pong, temporaryDirectory, terminal, writeRegistration } from "./fixture/persistent-pty-daemon"
 import { it } from "./lib/effect"
 
@@ -380,6 +380,160 @@ it.live("builds systemd-run scope args only on linux when OPENCODE_PTY_SYSTEMD_S
   }),
 )
 
+it.live("builds systemd-run scope args for child processes only on linux with a valid slice", () =>
+  Effect.gen(function* () {
+    const inputArgs = ["-c", "echo hi"]
+    const passthrough = childSpawnArgs("/bin/sh", inputArgs, { platform: "linux", slice: "" })
+    expect(passthrough).toEqual({ program: "/bin/sh", args: ["-c", "echo hi"], scoped: false })
+    expect(passthrough.args).not.toBe(inputArgs)
+
+    expect(
+      childSpawnArgs("/bin/sh", inputArgs, {
+        platform: "linux",
+        slice: "opencode-shells.slice",
+        memoryMax: "8G",
+      }),
+    ).toEqual({
+      program: "systemd-run",
+      args: [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice",
+        "opencode-shells.slice",
+        "--property=OOMPolicy=continue",
+        "--property=MemoryMax=8G",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo hi",
+      ],
+      scoped: true,
+    })
+
+    for (const memoryMax of [undefined, "", "   ", "8GiB", "-1G", "abc", "8G;id"]) {
+      expect(
+        childSpawnArgs("/bin/sh", ["-c", "true"], {
+          platform: "linux",
+          slice: "opencode-shells.slice",
+          memoryMax,
+        }),
+      ).toEqual({
+        program: "systemd-run",
+        args: [
+          "--user",
+          "--scope",
+          "--quiet",
+          "--collect",
+          "--slice",
+          "opencode-shells.slice",
+          "--property=OOMPolicy=continue",
+          "--",
+          "/bin/sh",
+          "-c",
+          "true",
+        ],
+        scoped: true,
+      })
+    }
+
+    for (const memoryMax of ["512M", "1024", "infinity", "INFINITY", "2T", "64K", "1P"]) {
+      expect(
+        childSpawnArgs("/bin/sh", [], {
+          platform: "linux",
+          slice: "opencode-shells.slice",
+          memoryMax,
+        }).args,
+      ).toContain(`--property=MemoryMax=${memoryMax}`)
+    }
+
+    for (const slice of ["   ", "opencode-shells", "opencode-shells.service", "../evil.slice", "bad slice.slice"]) {
+      expect(childSpawnArgs("/bin/sh", ["-c", "true"], { platform: "linux", slice })).toEqual({
+        program: "/bin/sh",
+        args: ["-c", "true"],
+        scoped: false,
+      })
+    }
+
+    expect(
+      childSpawnArgs("/bin/sh", ["-c", "true"], {
+        platform: "darwin",
+        slice: "opencode-shells.slice",
+        memoryMax: "8G",
+      }),
+    ).toEqual({
+      program: "/bin/sh",
+      args: ["-c", "true"],
+      scoped: false,
+    })
+
+    expect(
+      childSpawnArgs("/bin/sh", ["-c", "true"], {
+        platform: "win32",
+        slice: "opencode-shells.slice",
+        memoryMax: "8G",
+      }),
+    ).toEqual({
+      program: "/bin/sh",
+      args: ["-c", "true"],
+      scoped: false,
+    })
+
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const prevSlice = process.env.OPENCODE_PTY_CHILD_SLICE
+        const prevMemoryMax = process.env.OPENCODE_PTY_CHILD_MEMORY_MAX
+        delete process.env.OPENCODE_PTY_CHILD_SLICE
+        delete process.env.OPENCODE_PTY_CHILD_MEMORY_MAX
+        return { prevSlice, prevMemoryMax }
+      }),
+      () =>
+        Effect.sync(() => {
+          expect(childSpawnArgs("/bin/sh", ["-c", "true"], { platform: "linux" })).toEqual({
+            program: "/bin/sh",
+            args: ["-c", "true"],
+            scoped: false,
+          })
+
+          process.env.OPENCODE_PTY_CHILD_SLICE = "  opencode-shells.slice  "
+          process.env.OPENCODE_PTY_CHILD_MEMORY_MAX = " 4G "
+          expect(childSpawnArgs("/bin/sh", ["-c", "true"], { platform: "linux" })).toEqual({
+            program: "systemd-run",
+            args: [
+              "--user",
+              "--scope",
+              "--quiet",
+              "--collect",
+              "--slice",
+              "opencode-shells.slice",
+              "--property=OOMPolicy=continue",
+              "--property=MemoryMax=4G",
+              "--",
+              "/bin/sh",
+              "-c",
+              "true",
+            ],
+            scoped: true,
+          })
+
+          expect(childSpawnArgs("/bin/sh", ["-c", "true"], { platform: "linux", slice: "" })).toEqual({
+            program: "/bin/sh",
+            args: ["-c", "true"],
+            scoped: false,
+          })
+        }),
+      ({ prevSlice, prevMemoryMax }) =>
+        Effect.sync(() => {
+          if (prevSlice === undefined) delete process.env.OPENCODE_PTY_CHILD_SLICE
+          else process.env.OPENCODE_PTY_CHILD_SLICE = prevSlice
+          if (prevMemoryMax === undefined) delete process.env.OPENCODE_PTY_CHILD_MEMORY_MAX
+          else process.env.OPENCODE_PTY_CHILD_MEMORY_MAX = prevMemoryMax
+        }),
+    )
+  }),
+)
+
 if (process.platform === "linux") {
   const withScopeEnv = (pathValue: string) =>
     Effect.acquireRelease(
@@ -529,12 +683,7 @@ if (process.platform === "linux") {
       yield* Effect.promise(() =>
         writeFile(
           path.join(binDir, "systemd-run"),
-          [
-            "#!/bin/sh",
-            'while [ "$1" != "--" ]; do shift; done',
-            "shift",
-            'exec "$@"',
-          ].join("\n"),
+          ["#!/bin/sh", 'while [ "$1" != "--" ]; do shift; done', "shift", 'exec "$@"'].join("\n"),
           { mode: 0o755 },
         ),
       )

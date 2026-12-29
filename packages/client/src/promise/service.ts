@@ -27,6 +27,7 @@ export async function discover(options: DiscoverOptions = {}) {
 /** Ensure a healthy, compatible local service is running. */
 export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
   const timing = ensureTiming(options)
+  const noTerminate = options.noTerminate ?? process.env.OPENCODE_SERVICE_NO_TERMINATE === "1"
   const deadline = Date.now() + timing.promiseTimeout
   const pool = contenderPool(timing)
   let timeouts: { readonly info: Info; readonly count: number } | undefined
@@ -58,12 +59,18 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
           count: timeouts !== undefined && same(timeouts.info, registration.info) ? timeouts.count + 1 : 1,
         }
         if (timeouts.count >= 3) {
-          announce("missing")
-          console.warn("Background service is unresponsive; recovery cannot preserve persistent terminals")
-          await PtyHandoff.clear(options.file ?? fallback())
-          await terminate(registration.info, options, timing)
-          pool.evict(registration.info.pid)
-          pool.recruitNow()
+          if (noTerminate) {
+            console.warn(
+              "Background service is unresponsive; skipping termination because OPENCODE_SERVICE_NO_TERMINATE is set",
+            )
+          } else {
+            announce("missing")
+            console.warn("Background service is unresponsive; recovery cannot preserve persistent terminals")
+            await PtyHandoff.clear(options.file ?? fallback())
+            await terminate(registration.info, options, timing)
+            pool.evict(registration.info.pid)
+            pool.recruitNow()
+          }
           timeouts = undefined
         }
       } else timeouts = undefined
@@ -87,7 +94,10 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
       } else {
         const failed = pool.reap()
         if (failed !== undefined) throw failed
-        if (pool.shouldRecruit(registration.info !== undefined)) {
+        if (
+          pool.shouldRecruit(registration.info !== undefined) &&
+          !(noTerminate && registration.timedOut && registration.info !== undefined)
+        ) {
           announce("missing")
           pool.add(await spawnContender())
         }

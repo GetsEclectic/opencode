@@ -1,6 +1,6 @@
 import { NodeFileSystem } from "@effect/platform-node"
 import { expect, test } from "bun:test"
-import { Effect, FileSystem } from "effect"
+import { Effect, FileSystem, Logger } from "effect"
 import { writeFile } from "node:fs/promises"
 import { Service, type EnsureReason } from "../src/effect/service"
 import {
@@ -200,6 +200,86 @@ test("evicts an unresponsive registered service before starting its replacement"
   expect(replacement.pid).not.toBe(original.pid)
   expect(endpoint.url).toBe(replacement.url)
   expect(await status(endpoint.url)).toMatchObject({ version: "test", pid: replacement.pid })
+})
+
+test("skips terminating an unresponsive service when noTerminate or OPENCODE_SERVICE_NO_TERMINATE=1 is set", async () => {
+  for (const mode of ["option", "env"] as const) {
+    await using fixture = await serviceFixture()
+    const registration = fixture.registration
+    const existing = fixture.spawn("hanging")
+    await fixture.waitForFile()
+    const handoffFile = registration + ".pty-handoff"
+    const handoffBody = JSON.stringify({
+      source: { pid: existing.pid, url: (await Bun.file(registration).json()).url },
+      handoff: null,
+      expiresAt: Date.now() + 60_000,
+    })
+    await writeFile(handoffFile, handoffBody)
+    const warnings: string[] = []
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(String(message))
+    })
+    const prev = process.env.OPENCODE_SERVICE_NO_TERMINATE
+    if (mode === "env") process.env.OPENCODE_SERVICE_NO_TERMINATE = "1"
+    else delete process.env.OPENCODE_SERVICE_NO_TERMINATE
+    try {
+      const error = await Effect.runPromise(
+        ensure(
+          {
+            file: registration,
+            version: "test",
+            command: fixture.command("record-start"),
+            ...(mode === "option" ? { noTerminate: true } : {}),
+          },
+          { promiseTimeout: 550 },
+        ).pipe(Effect.provide(NodeFileSystem.layer), Effect.provide(Logger.layer([logger]))),
+      ).catch((err: unknown) => err)
+
+      expect(error).toBeInstanceOf(Error)
+      if (!(error instanceof Error)) throw error
+      expect(error.message).toBe("Timed out waiting for the background service to start")
+      expect((await Bun.file(registration + ".requests").text()).trim().split("\n").length).toBeGreaterThanOrEqual(3)
+      expect(existing.exitCode).toBe(null)
+      expect(await Bun.file(registration + ".signal").exists()).toBe(false)
+      expect(await Bun.file(registration + ".started").exists()).toBe(false)
+      expect(await Bun.file(handoffFile).text()).toBe(handoffBody)
+      expect(warnings).toContain(
+        "Background service is unresponsive; skipping termination because OPENCODE_SERVICE_NO_TERMINATE is set",
+      )
+    } finally {
+      if (prev === undefined) delete process.env.OPENCODE_SERVICE_NO_TERMINATE
+      else process.env.OPENCODE_SERVICE_NO_TERMINATE = prev
+    }
+  }
+})
+
+test("explicit noTerminate: false overrides OPENCODE_SERVICE_NO_TERMINATE=1", async () => {
+  await using fixture = await serviceFixture()
+  const registration = fixture.registration
+  const existing = fixture.spawn("hanging")
+  await fixture.waitForFile()
+  const original = await Bun.file(registration).json()
+  const prev = process.env.OPENCODE_SERVICE_NO_TERMINATE
+  process.env.OPENCODE_SERVICE_NO_TERMINATE = "1"
+  try {
+    const endpoint = await run(
+      ensure({
+        file: registration,
+        version: "test",
+        command: fixture.command("delayed", "10"),
+        noTerminate: false,
+      }),
+    )
+    const replacement = await Bun.file(registration).json()
+    fixture.track(replacement.pid)
+
+    expect(await existing.exited).toBe(stoppedExitCode)
+    expect(replacement.pid).not.toBe(original.pid)
+    expect(endpoint.url).toBe(replacement.url)
+  } finally {
+    if (prev === undefined) delete process.env.OPENCODE_SERVICE_NO_TERMINATE
+    else process.env.OPENCODE_SERVICE_NO_TERMINATE = prev
+  }
 })
 
 test("signals an unresponsive registered service process", async () => {

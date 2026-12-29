@@ -20,6 +20,7 @@ import { Pty } from "@opencode/schema/pty"
 import { Global } from "@opencode/util/global"
 import { ShellSelect } from "../shell/select.js"
 import {
+  childSpawnArgs,
   makeDaemonTransport,
   type DaemonAttachment,
   type DaemonError,
@@ -235,6 +236,10 @@ const makeLayer = (options: Options = {}) =>
           ),
         )
         if (!directory) return yield* new InvalidCwdError({ cwd, message: `cwd is not a directory: ${cwd}` })
+        // Intentionally not wrapped with childSpawnArgs: opencode-pty records request.program/args
+        // verbatim as ProcessInfo.command for PersistentPty.Info, so wrapping create_pty would expose
+        // systemd-run as the terminal's command and args in API responses and UI. createPipe covers
+        // agent tools.shell() executions.
         const response = yield* request(
           daemon,
           {
@@ -428,12 +433,13 @@ const makeLayer = (options: Options = {}) =>
       })
 
       const createPipe = Effect.fn("PersistentPty.createPipe")(function* (input: CreatePipeInput) {
+        const spawn = childSpawnArgs(input.program, input.args)
         const response = yield* daemon
           .request(
             {
               op: "create_pipe",
-              program: input.program,
-              args: input.args,
+              program: spawn.program,
+              args: spawn.args,
               cwd: input.cwd,
               env: input.env,
               group_id: input.groupID,
