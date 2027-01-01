@@ -256,7 +256,7 @@ export function childSpawnArgs(
         "--collect",
         "--slice",
         slice,
-        "--property=OOMPolicy=continue",
+        "--property=OOMPolicy=kill",
         ...(validMemoryMax ? [`--property=MemoryMax=${validMemoryMax}`] : []),
         "--",
         program,

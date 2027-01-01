@@ -227,7 +227,7 @@ describe("PersistentPty pipe processes", () => {
                   "--collect",
                   "--slice",
                   "opencode-shells.slice",
-                  "--property=OOMPolicy=continue",
+                  "--property=OOMPolicy=kill",
                   "--property=MemoryMax=8G",
                   "--",
                   input.program,
